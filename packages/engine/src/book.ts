@@ -135,6 +135,11 @@ export class OrderBook {
 }
 
 function validate(o: OrderInput): void {
+  if (typeof o.id !== "string" || !o.id.trim()) throw new Error("order id is required");
+  if (typeof o.userId !== "string" || !o.userId.trim()) throw new Error("userId is required");
+  if (o.tif !== undefined && o.tif !== "GTC" && o.tif !== "IOC") {
+    throw new Error(`invalid time in force: ${String(o.tif)}`);
+  }
   if (!Number.isInteger(o.price) || o.price < MIN_PRICE || o.price > MAX_PRICE) {
     throw new Error(`price must be an integer ${MIN_PRICE}..${MAX_PRICE}`);
   }

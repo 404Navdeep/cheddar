@@ -149,12 +149,22 @@ export async function audit(db: AnyDb): Promise<string[]> {
            OR (wh.status = 'moldy' AND w.status <> 'moldy')`,
   );
   await check(
-    "resolved wheel without exactly one winner (multi-outcome)",
-    sql`SELECT wh.id, COUNT(*) FILTER (WHERE w.status = 'resolved_yes')::int AS winners, COUNT(*)::int AS wedges
-        FROM wheels wh JOIN wedges w ON w.wheel_id = wh.id
+    "resolved wheel disagrees with settlement outcome",
+    sql`SELECT wh.id, s.outcome,
+               COUNT(*) FILTER (WHERE w.status = 'resolved_yes')::int AS winners,
+               COUNT(*)::int AS wedges
+        FROM wheels wh
+        JOIN wedges w ON w.wheel_id = wh.id
+        LEFT JOIN settlements s ON s.wheel_id = wh.id AND s.status = 'approved'
         WHERE wh.status = 'resolved'
-        GROUP BY wh.id
-        HAVING COUNT(*) > 1 AND COUNT(*) FILTER (WHERE w.status = 'resolved_yes') <> 1`,
+        GROUP BY wh.id, s.outcome
+        HAVING (
+          (s.outcome IS NULL OR s.outcome = 'wedge_wins') AND COUNT(*) > 1 AND COUNT(*) FILTER (WHERE w.status = 'resolved_yes') <> 1
+        ) OR (
+          s.outcome = 'all_no' AND COUNT(*) FILTER (WHERE w.status = 'resolved_yes') <> 0
+        ) OR (
+          s.outcome = 'all_yes' AND COUNT(*) FILTER (WHERE w.status = 'resolved_yes') <> COUNT(*)
+        )`,
   );
   return problems;
 }

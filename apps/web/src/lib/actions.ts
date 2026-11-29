@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import {
   CHURN_NOT_FOUND,
+  logEvent,
   addCategory,
   grantLatta,
   removeCategory,
@@ -73,7 +74,7 @@ import { getDb, getExchange, getHackatime } from "./db";
 import { env } from "./env";
 import { formatLatta, parseLatta } from "./format";
 import { DEFAULT_SLIPPAGE, capLevels, levelsFor, quoteBuy, quoteSell } from "./market";
-import { requote, requoteAll, requoteForWedge } from "./mouse-job";
+import { requote, requoteForWedge } from "./mouse-job";
 import { referralConfig } from "./referral";
 import { depthFor, wheelChances } from "./queries";
 import { currentUser } from "./session";
@@ -81,6 +82,12 @@ import { currentUser } from "./session";
 export type ActionResult = { ok: true; message: string } | { ok: false; error: string };
 
 const fail = (error: string): ActionResult => ({ ok: false, error });
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function requireUuid(value: string, label = "id"): string {
+  if (!UUID_RE.test(value)) throw new ExchangeError("INVALID", `invalid ${label}`);
+  return value;
+}
 
 /** Turn expected errors into messages; let real bugs surface in the server log. */
 async function attempt(fn: () => Promise<ActionResult>): Promise<ActionResult> {
@@ -93,9 +100,6 @@ async function attempt(fn: () => Promise<ActionResult>): Promise<ActionResult> {
   }
 }
 
-/** Slack token for DMing users. Missing = notifications silently skipped. */
-const slackToken = process.env.SLACK_BOT_TOKEN;
-
 /**
  * DM a user on Slack. Fire-and-forget: failures are logged but never break the action.
  * `userId` is a Cheddar user id (we look up their Slack id from the DB).
@@ -105,7 +109,8 @@ async function notifySlackUser(
   userId: string,
   message: Omit<SlackMessage, "channel">,
 ) {
-  if (!slackToken) {
+  const token = env.slackBotToken;
+  if (!token) {
     console.error("Slack notify skipped: SLACK_BOT_TOKEN not configured");
     return;
   }
@@ -119,7 +124,10 @@ async function notifySlackUser(
       console.error(`Slack notify skipped: user ${userId} has no slack_id`);
       return;
     }
-    await sendSlackMessage(slackToken, { channel: row.slackId, ...message });
+    const res = await sendSlackMessage(token, { channel: row.slackId, ...message });
+    if (!res.ok) {
+      console.error(`Slack notify failed for user ${userId}: ${res.error ?? "unknown"}`);
+    }
   } catch (e) {
     console.error("Slack notify failed:", e);
   }
@@ -178,32 +186,42 @@ export interface TradeInput {
 export async function placeOrderAction(input: TradeInput): Promise<ActionResult> {
   return attempt(async () => {
     const u = await signedIn(true);
-    await takeRate(await getDb(), u.id, RATES.order);
-    settleReferral(u.id);
+    const wedgeId = requireUuid(input.wedgeId, "wedgeId");
+    const db = await getDb();
     const ex = await getExchange();
     const label = `${input.side === "BUY" ? "Bought" : "Sold"} ${input.outcome === "YES" ? "Yes" : "No"}`;
 
     if (input.mode === "limit") {
+      const price = Number(input.price);
+      const qty = Number(input.shares);
+      if (!Number.isInteger(price) || price < 1 || price > 99) {
+        return fail("Price must be a whole number of cents between 1 and 99.");
+      }
+      if (!Number.isInteger(qty) || qty <= 0 || qty > 1_000_000) {
+        return fail("Quantity must be a whole number of shares between 1 and 1,000,000.");
+      }
+      await takeRate(db, u.id, RATES.order);
       const r = await ex.placeOrder({
         userId: u.id,
-        wedgeId: input.wedgeId,
+        wedgeId,
         outcome: input.outcome,
         side: input.side,
-        price: Number(input.price),
-        qty: Number(input.shares),
+        price,
+        qty,
       });
-      after(() => requoteForWedge(input.wedgeId));
+      if (r.trades.length > 0) settleReferral(u.id);
+      after(() => requoteForWedge(wedgeId));
       revalidatePath("/", "layout");
       if (r.status === "filled") return { ok: true, message: `${label}: ${r.filled} shares filled.` };
       return {
         ok: true,
-        message: r.filled ? `${r.filled} shares filled, ${r.remaining} resting on the book.` : `Order placed: ${r.remaining} shares at ${input.price}¢.`,
+        message: r.filled ? `${r.filled} shares filled, ${r.remaining} resting on the book.` : `Order placed: ${r.remaining} shares at ${price}¢.`,
       };
     }
 
     // Market orders: quote against the current book within the slippage cap, then send an IOC
     // limited to the worst price inside that cap, so the order can never fill beyond it.
-    const depth = (await depthFor([input.wedgeId])).get(input.wedgeId)!;
+    const depth = (await depthFor([wedgeId])).get(wedgeId)!;
     const slippage = Number.isFinite(input.slippage) ? Number(input.slippage) : DEFAULT_SLIPPAGE;
     const { levels, cap } = capLevels(levelsFor(depth, input.outcome, input.side), input.side, slippage);
     if (cap == null) return fail("Nobody is on the other side right now. Try a limit order.");
@@ -226,16 +244,18 @@ export async function placeOrderAction(input: TradeInput): Promise<ActionResult>
       partial = q.shares < want;
     }
     if (!qty || limit == null) return fail(`Nothing fills within ${cap}¢. Raise your slippage or use a limit order.`);
+    await takeRate(db, u.id, RATES.order);
     const r = await ex.placeOrder({
       userId: u.id,
-      wedgeId: input.wedgeId,
+      wedgeId,
       outcome: input.outcome,
       side: input.side,
       price: limit,
       qty,
       tif: "IOC",
     });
-    after(() => requoteForWedge(input.wedgeId));
+    if (r.trades.length > 0) settleReferral(u.id);
+    after(() => requoteForWedge(wedgeId));
     revalidatePath("/", "layout");
     if (!r.filled) return fail("The price moved before your order arrived. Nothing was filled.");
     const cash = r.trades.reduce((s, t) => s + Math.abs(t.legs.find((l) => l.userId === u.id)?.cash ?? 0), 0);
@@ -304,14 +324,17 @@ export interface ProposalFormInput {
 
 function proposalFields(input: ProposalFormInput) {
   const outcomes = (Array.isArray(input.outcomes) ? input.outcomes : []).map((s) => String(s).trim()).filter(Boolean);
-  const dateValues = input.dateValues
-    ? input.dateValues
-        .map((s) => {
-          const d = new Date(s);
-          return Number.isNaN(d.getTime()) ? null : d;
-        })
-        .filter((d): d is Date => d !== null)
-    : null;
+  let dateValues: Date[] | null = null;
+  if (input.dateValues && input.dateValues.length > 0) {
+    if (input.dateValues.length !== outcomes.length) {
+      throw new ExchangeError("INVALID", "Every date outcome needs a valid date.");
+    }
+    dateValues = input.dateValues.map((s) => {
+      const d = new Date(s);
+      if (Number.isNaN(d.getTime())) throw new ExchangeError("INVALID", "One of the outcome dates isn't valid.");
+      return d;
+    });
+  }
   if (outcomes.length === 1) throw new ExchangeError("INVALID", "A multi-outcome wheel needs at least two outcomes.");
   return {
     title: input.title,
@@ -320,7 +343,7 @@ function proposalFields(input: ProposalFormInput) {
     resolutionCriteria: input.resolutionCriteria,
     icon: input.icon,
     outcomes: outcomes.length ? outcomes : ["Yes"],
-    dateValues: dateValues?.length ? dateValues : null,
+    dateValues,
     closesAt: parseClose(input.closesAt),
     allowAdditions: outcomes.length > 1 && !!input.allowAdditions,
   };
@@ -358,11 +381,26 @@ export async function updateProposalAction(proposalId: string, input: ProposalFo
 /** Cheesemongers: edit a live wheel. Existing outcomes can be renamed; new ones are added. */
 export async function updateWheelAction(
   wheelId: string,
-  input: ProposalFormInput & { labels: Record<string, string>; newOutcomes: string[] },
+  input: ProposalFormInput & {
+    labels: Record<string, string>;
+    newOutcomes: string[];
+    editDateValues?: Record<string, string>;
+    newDateValues?: string[];
+  },
 ): Promise<ActionResult> {
   return attempt(async () => {
     const u = await signedIn();
     const db = await getDb();
+    let parsedDateMap: Record<string, Date> | undefined;
+    if (input.editDateValues) {
+      parsedDateMap = {};
+      for (const [id, raw] of Object.entries(input.editDateValues)) {
+        if (!raw) continue;
+        const d = new Date(raw);
+        if (Number.isNaN(d.getTime())) throw new ExchangeError("INVALID", "One of the outcome dates isn't valid.");
+        parsedDateMap[id] = d;
+      }
+    }
     await updateWheel(db, {
       wheelId,
       editorId: u.id,
@@ -375,15 +413,23 @@ export async function updateWheelAction(
         closesAt: parseClose(input.closesAt),
         allowAdditions: !!input.allowAdditions,
         labels: input.labels ?? {},
+        dateValues: parsedDateMap,
       },
     });
     const added: string[] = [];
     // "Other" goes in last so it stays the bottom row.
-    const toAdd = (input.newOutcomes ?? []).map((x) => String(x).trim()).filter(Boolean);
-    toAdd.sort((a, b) => Number(isOtherLabel(a)) - Number(isOtherLabel(b)));
-    for (const label of toAdd) {
-      await addOutcome(db, { wheelId, actorId: u.id, label });
-      added.push(label);
+    const rawNew = (input.newOutcomes ?? []).map((x, idx) => ({
+      label: String(x).trim(),
+      dateRaw: input.newDateValues?.[idx],
+    })).filter((x) => x.label.length > 0);
+    rawNew.sort((a, b) => Number(isOtherLabel(a.label)) - Number(isOtherLabel(b.label)));
+    for (const item of rawNew) {
+      const dateValue = item.dateRaw ? new Date(item.dateRaw) : undefined;
+      if (dateValue && Number.isNaN(dateValue.getTime())) {
+        throw new ExchangeError("INVALID", `Invalid date for "${item.label}".`);
+      }
+      await addOutcome(db, { wheelId, actorId: u.id, label: item.label, dateValue });
+      added.push(item.label);
     }
     after(() => requote(wheelId));
     revalidatePath("/", "layout");
@@ -460,7 +506,7 @@ export async function reviewProposalAction(
     const u = await signedIn();
     const db = await getDb();
     const [proposal] = await db
-      .select({ proposerId: proposals.proposerId })
+      .select({ proposerId: proposals.proposerId, title: proposals.title })
       .from(proposals)
       .where(eq(proposals.id, proposalId))
       .limit(1);
@@ -476,10 +522,12 @@ export async function reviewProposalAction(
       return { ok: true, message: `Approved: /wheel/${wheel.slug}` };
     }
     await rejectProposal(db, { proposalId, reviewerId: u.id, note }, reviewOpts());
-    await notifySlackUser(db, proposal!.proposerId, {
-      text: `Your proposal “${proposal?.proposerId ? "" : ""}” was rejected.`,
-      blocks: proposalRejectedBlocks(note),
-    });
+    if (proposal) {
+      await notifySlackUser(db, proposal.proposerId, {
+        text: `Your proposal “${proposal.title}” was rejected.`,
+        blocks: proposalRejectedBlocks(note),
+      });
+    }
     revalidatePath("/cheesemongers");
     return { ok: true, message: "Proposal rejected." };
   });
@@ -632,11 +680,13 @@ export async function reviewSettlementAction(
       return { ok: true, message: `Ripened! Paid out ${formatLatta(paid)}.` };
     }
     await rejectSettlement(db, { settlementId, reviewerId: u.id, note }, reviewOpts());
-    await notifySlackUser(db, settlement!.proposerId, {
-      text: `Your settlement request was rejected.`,
-      blocks: settlementRejectedBlocks(note),
-    });
-    after(() => requoteAll());
+    if (settlement) {
+      await notifySlackUser(db, settlement.proposerId, {
+        text: `Your settlement request was rejected.`,
+        blocks: settlementRejectedBlocks(note),
+      });
+      after(() => requote(settlement.wheelId));
+    }
     revalidatePath("/", "layout");
     return { ok: true, message: "Settlement rejected. Trading stays open." };
   });
@@ -820,6 +870,7 @@ export async function haltWedgeAction(wedgeId: string, halt: boolean, reason: st
 export async function haltPassedDateWedgesAction(wheelId: string): Promise<ActionResult> {
   return attempt(async () => {
     const u = await signedIn();
+    requireUuid(wheelId, "wheelId");
     const db = await getDb();
     const [wheel] = await db
       .select({ marketType: wheels.marketType })
@@ -828,7 +879,8 @@ export async function haltPassedDateWedgesAction(wheelId: string): Promise<Actio
       .limit(1);
     if (!wheel) return { ok: false, error: "Wheel not found" };
     if (wheel.marketType !== "date") return { ok: false, error: "This wheel is not a date market." };
-    const r = await haltPassedDateWedges(db, { actorId: u.id });
+    const r = await haltPassedDateWedges(db, { actorId: u.id, wheelId });
+    if (r.halted > 0) after(() => requote(wheelId));
     revalidatePath("/", "layout");
     return { ok: true, message: `Halted ${r.halted} passed date outcome${r.halted === 1 ? "" : "s"}.` };
   });
@@ -840,6 +892,7 @@ export async function undoTradeAction(tradeId: number): Promise<ActionResult> {
     const u = await signedIn();
     const db = await getDb();
     const r = await undoTrade(db, { actorId: u.id, tradeId });
+    after(() => requote(r.wheelId));
     // Fire-and-forget Slack notification — never fail the trade reversal because of it
     try {
       await notifySlackUsers(db, r.users, {
@@ -862,13 +915,14 @@ export async function sendSlackAnnouncement(
   return attempt(async () => {
     const u = await signedIn();
     if (!u.isSuperAdmin) return fail("Only super admins can send announcements.");
-    if (!slackToken) return fail("SLACK_BOT_TOKEN is not configured on the server.");
+    const token = env.slackBotToken;
+    if (!token) return fail("SLACK_BOT_TOKEN is not configured on the server.");
 
     let blocks: SlackBlock[];
     try {
       blocks = JSON.parse(blocksJson);
-      if (!Array.isArray(blocks)) throw new Error("blocks must be a JSON array");
-    } catch (e) {
+      if (!Array.isArray(blocks) || blocks.length === 0) throw new Error("blocks must be a non-empty JSON array");
+    } catch {
       return fail("Invalid Block Kit JSON. Paste a valid blocks array.");
     }
 
@@ -878,7 +932,7 @@ export async function sendSlackAnnouncement(
     if (filter === "super-admins") conds.push(eq(users.isSuperAdmin, true));
 
     const rows = await db
-      .select({ id: users.id, slackId: users.slackId, name: users.name })
+      .select({ id: users.id, slackId: users.slackId })
       .from(users)
       .where(and(...conds));
 
@@ -892,20 +946,39 @@ export async function sendSlackAnnouncement(
       .join("\n")
       .slice(0, 2000) || "Cheddar announcement";
 
-    await Promise.all(
-      rows.map((row) =>
-        sendSlackMessage(slackToken, {
-          channel: row.slackId!,
-          text,
-          blocks,
-        }),
-      ),
-    );
+    let sent = 0;
+    let failed = 0;
+    const BATCH = 10;
+    for (let i = 0; i < rows.length; i += BATCH) {
+      const chunk = rows.slice(i, i + BATCH);
+      const results = await Promise.all(
+        chunk.map((row) =>
+          sendSlackMessage(token, {
+            channel: row.slackId!,
+            text,
+            blocks,
+          }).catch((e) => ({ ok: false, error: (e as Error).message })),
+        ),
+      );
+      for (const r of results) {
+        if (r.ok) sent++;
+        else failed++;
+      }
+      if (i + BATCH < rows.length) await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
+    await logEvent(db, {
+      actorId: u.id,
+      action: "slack.announce",
+      details: { filter, total: rows.length, sent, failed },
+    });
 
     revalidatePath("/", "layout");
     return {
       ok: true,
-      message: `Sent announcement to ${rows.length} user${rows.length === 1 ? "" : "s"}.`,
+      message: failed
+        ? `Sent announcement to ${sent} user${sent === 1 ? "" : "s"} (${failed} failed).`
+        : `Sent announcement to ${sent} user${sent === 1 ? "" : "s"}.`,
     };
   });
 }

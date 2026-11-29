@@ -33,7 +33,21 @@ export const isOtherLabel = (label: string) => label.trim().toLowerCase() === OT
 
 function cleanFields(input: ProposalFields, now: Date) {
   const outcomes = cleanOutcomes(input.outcomes);
-  const dateValues = input.dateValues ? input.dateValues.map((d) => d.toISOString()) : null;
+  let dateValues: string[] | null = null;
+  if (input.dateValues && input.dateValues.length > 0) {
+    if (outcomes.length < 2) {
+      throw new ExchangeError("INVALID", "a date market needs at least two outcomes");
+    }
+    if (input.dateValues.length !== outcomes.length) {
+      throw new ExchangeError("INVALID", "each date outcome needs a valid date");
+    }
+    dateValues = input.dateValues.map((d) => {
+      if (!(d instanceof Date) || Number.isNaN(d.getTime())) {
+        throw new ExchangeError("INVALID", "one of the outcome dates isn't valid");
+      }
+      return d.toISOString();
+    });
+  }
   return {
     title: requireText(input.title, "title", 200),
     description: (input.description ?? "").trim().slice(0, 10_000),

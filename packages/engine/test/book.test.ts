@@ -127,6 +127,9 @@ describe("OrderBook", () => {
     expect(() => b.place(o({ userId: "a", outcome: "YES", side: "BUY", price: 100, qty: 1 }))).toThrow();
     expect(() => b.place(o({ userId: "a", outcome: "YES", side: "BUY", price: 50, qty: 0 }))).toThrow();
     expect(() => b.place(o({ userId: "a", outcome: "YES", side: "BUY", price: 50.5, qty: 1 }))).toThrow();
+    expect(() => b.place(o({ id: "", userId: "a", outcome: "YES", side: "BUY", price: 50, qty: 1 }))).toThrow();
+    expect(() => b.place(o({ userId: " ", outcome: "YES", side: "BUY", price: 50, qty: 1 }))).toThrow();
+    expect(() => b.place(o({ userId: "a", outcome: "YES", side: "BUY", price: 50, qty: 1, tif: "FOK" as "IOC" }))).toThrow();
   });
 
   it("conserves value: cash legs always net to 0 or +/-100 per minted/burned pair", () => {

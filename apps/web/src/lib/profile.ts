@@ -38,14 +38,14 @@ export async function userProfile(id: string): Promise<UserProfile | null> {
       SELECT COALESCE(SUM(ABS(l.cash)), 0)::text AS volume, COUNT(DISTINCT l.trade_id)::int AS trades,
              COUNT(DISTINCT wd.wheel_id)::int AS wheels
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id JOIN wedges wd ON wd.id = t.wedge_id
-      WHERE l.user_id = ${id}`),
+      WHERE l.user_id = ${id} AND t.undone_at IS NULL`),
     // Net result per ripened wheel: payouts plus (negative) cash spent and received trading.
     db.execute(sql`
       WITH mine AS (
         SELECT wd.wheel_id, SUM(l.cash) AS c
         FROM trade_legs l JOIN trades t ON t.id = l.trade_id JOIN wedges wd ON wd.id = t.wedge_id
         JOIN wheels wh ON wh.id = wd.wheel_id AND wh.status IN ('resolved', 'moldy')
-        WHERE l.user_id = ${id} GROUP BY wd.wheel_id
+        WHERE l.user_id = ${id} AND t.undone_at IS NULL GROUP BY wd.wheel_id
       ), paid AS (
         SELECT wd.wheel_id, SUM(ll.amount) AS p
         FROM journal_entries e JOIN ledger_lines ll ON ll.entry_id = e.id
@@ -63,7 +63,7 @@ export async function userProfile(id: string): Promise<UserProfile | null> {
     db.execute(sql`
       SELECT wh.slug AS "wheelSlug", wh.title AS "wheelTitle", wd.label, l.outcome, l.shares, l.cash::text AS cash, t.created_at AS at
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id JOIN wedges wd ON wd.id = t.wedge_id JOIN wheels wh ON wh.id = wd.wheel_id
-      WHERE l.user_id = ${id} ORDER BY t.id DESC LIMIT 15`),
+      WHERE l.user_id = ${id} AND t.undone_at IS NULL ORDER BY t.id DESC LIMIT 15`),
   ]);
 
   const s = (stats as unknown as Rows<{ volume: string; trades: number; wheels: number }>).rows[0]!;

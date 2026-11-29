@@ -270,7 +270,7 @@ export const wheels = pgTable(
   (t) => [
     index("wheels_status_idx").on(t.status, t.closesAt),
     check("wheels_liquidity_range", sql`${t.liquidity} BETWEEN 0 AND 1000000`),
-    check("wheels_market_type_range", sql`${t.marketType} IN ('standard', 'date')`),
+    check("wheels_market_type_check", sql`${t.marketType} IN ('standard', 'date')`),
   ],
 );
 
@@ -294,6 +294,7 @@ export const wedges = pgTable(
   },
   (t) => [
     unique("wedges_wheel_label_uq").on(t.wheelId, t.label),
+    index("wedges_date_value_idx").on(t.dateValue),
     check("wedges_last_price_range", sql`${t.lastYesPrice} IS NULL OR ${t.lastYesPrice} BETWEEN 1 AND 99`),
   ],
 );
@@ -358,6 +359,7 @@ export const settlements = pgTable(
       "settlements_winner_iff_wedge_wins",
       sql`(${t.outcome} = 'wedge_wins') = (${t.winningWedgeId} IS NOT NULL)`,
     ),
+    index("settlements_event_date_idx").on(t.eventDate),
     // At most one pending and one approved settlement per wheel.
     uniqueIndex("settlements_one_pending_uq").on(t.wheelId).where(sql`${t.status} = 'pending'`),
     uniqueIndex("settlements_one_approved_uq").on(t.wheelId).where(sql`${t.status} = 'approved'`),

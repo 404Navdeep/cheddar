@@ -73,6 +73,13 @@ export function fairPlayStep(accepted: boolean, returnTo: string): string {
   return accepted ? returnTo : `/welcome?returnTo=${encodeURIComponent(returnTo)}`;
 }
 
+const isUniqueViolation = (e: unknown) => {
+  for (let cur: unknown = e; cur && typeof cur === "object"; cur = (cur as { cause?: unknown }).cause) {
+    if ((cur as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
+};
+
 /** Create or update the Cheddar user for a Hack Club Auth identity. */
 export async function upsertHcaUser(claims: Record<string, unknown>): Promise<string> {
   const sub = str(claims.sub);
@@ -90,31 +97,47 @@ export async function upsertHcaUser(claims: Record<string, unknown>): Promise<st
   const promote = superAdmin || (!!slackId && env.cheesemongerSlackIds.includes(slackId));
   const roles = { ...(promote ? { isCheesemonger: true } : {}), ...(superAdmin ? { isSuperAdmin: true } : {}) };
   const db = await getDb();
-  const seedName = await freeName(db, hcaName);
 
   // First login of someone a Cheesemonger added as a Mouse funder before they signed up:
   // take over that placeholder so their Churn history (and The Mouse's credit) carries over.
   if (slackId) {
     const [known] = await db.select({ id: users.id }).from(users).where(eq(users.hcaSub, sub));
     if (!known) {
+      const seedName = await freeName(db, hcaName);
       const [claimed] = await db
         .update(users)
         .set({ hcaSub: sub, ...profile, name: sql`coalesce(${users.name}, ${seedName}::text)`, ...roles })
         .where(and(eq(users.slackId, slackId), isNull(users.hcaSub), eq(users.isBot, false)))
         .returning({ id: users.id });
       if (claimed) return claimed.id;
+      const [slackOwner] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.slackId, slackId));
+      if (slackOwner) {
+        throw new OAuthError("That Slack account is already linked to another Hack Club login.");
+      }
     }
   }
 
-  const [row] = await db
-    .insert(users)
-    .values({ hcaSub: sub, ...profile, name: seedName, isCheesemonger: promote, isSuperAdmin: superAdmin })
-    .onConflictDoUpdate({
-      target: users.hcaSub,
-      set: { ...profile, ...roles },
-    })
-    .returning({ id: users.id });
-  return row!.id;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const seedName = await freeName(db, hcaName);
+    try {
+      const [row] = await db
+        .insert(users)
+        .values({ hcaSub: sub, ...profile, name: seedName, isCheesemonger: promote, isSuperAdmin: superAdmin })
+        .onConflictDoUpdate({
+          target: users.hcaSub,
+          set: { ...profile, ...roles },
+        })
+        .returning({ id: users.id });
+      return row!.id;
+    } catch (e) {
+      if (isUniqueViolation(e) && attempt < 2) continue;
+      throw e;
+    }
+  }
+  throw new OAuthError("Could not create your account. Please try again.");
 }
 
 /** Attach a Hackatime account (from its OAuth /me) to a Cheddar user, then pay their Churn. */
@@ -132,6 +155,15 @@ export async function linkHackatime(
   if (!u) throw new OAuthError("Please log in again.");
   if (u.slackId && htSlack && u.slackId !== htSlack) {
     throw new OAuthError("That Hackatime account belongs to a different Slack user than your Hack Club account.");
+  }
+  if (!u.slackId && htSlack) {
+    const [funder] = await db
+      .select({ slackId: mouseFunders.slackId })
+      .from(mouseFunders)
+      .where(and(eq(mouseFunders.slackId, htSlack), eq(mouseFunders.active, true)));
+    if (funder) {
+      throw new OAuthError("That Hackatime account belongs to a Mouse funder.");
+    }
   }
   const [taken] = await db.select({ id: users.id }).from(users).where(eq(users.hackatimeUserId, hackatimeUserId));
   if (taken && taken.id !== userId) {

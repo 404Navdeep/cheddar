@@ -20,7 +20,7 @@ import { SuggestOutcome } from "@/components/SuggestOutcome";
 import { Tabs } from "@/components/Tabs";
 import { TradePanel, type TradeWedge } from "@/components/TradePanel";
 import { WheelStatus, resolvedLabel } from "@/components/WheelCard";
-import { cancelOrderAction, haltPassedDateWedgesAction, haltWedgeAction, undoTradeAction } from "@/lib/actions";
+import { cancelOrderAction, haltWedgeAction, undoTradeAction } from "@/lib/actions";
 import { formatChance, formatDate, formatDateEst, formatLatta, formatShares, timeAgo } from "@/lib/format";
 import { marketEmbedState } from "@/lib/market-embed";
 import { bestPrice } from "@/lib/market";
@@ -87,20 +87,9 @@ export default async function WheelPage({
   searchParams: Promise<{ w?: string; o?: string }>;
 }) {
   const [{ slug }, sp, user] = await Promise.all([params, searchParams, currentUser()]);
-  let data = await getWheel(slug);
+  const data = await getWheel(slug);
   if (!data) notFound();
-  let { wheel, depth, history, settlement, creatorName, settlementBy, settlementProposedBy } = data;
-  // On date markets, auto-halt any options whose date has passed, then refresh.
-  if (wheel.marketType === "date" && wheel.status === "open") {
-    await haltPassedDateWedgesAction(wheel.id);
-    data = await getWheel(slug);
-    if (!data) notFound();
-    ({ wheel, depth, history, settlement, creatorName, settlementBy, settlementProposedBy } = data);
-  }
-  // On date markets, auto-halt any options whose date has passed.
-  if (wheel.marketType === "date" && wheel.status === "open") {
-    await haltPassedDateWedgesAction(wheel.id);
-  }
+  const { wheel, depth, history, settlement, creatorName, settlementBy, settlementProposedBy } = data;
   // Logged-in people share a link that signs new people up as their invites.
   const shareUrl = user ? inviteUrl(await ensureReferralCode(await getDb(), user.id), `/wheel/${wheel.slug}`) : `${env.appUrl}/wheel/${wheel.slug}`;
   const binary = wheel.wedges.length === 1;
@@ -174,7 +163,9 @@ export default async function WheelPage({
       ? { reason: "Your account is suspended.", cta: "Suspended" }
       : user.isMouseFunder
         ? { reason: "Mouse funders can browse but not trade.", cta: "Feeding The Mouse", icon: <MouseIcon size={18} /> }
-        : wheel.tradingPausedAt
+        : !user.hasAcceptedFairPlay
+          ? { reason: "Read and accept the fair play rules before trading.", href: `/welcome?returnTo=/wheel/${slug}`, cta: "Accept fair play rules" }
+          : wheel.tradingPausedAt
           ? {
               reason: wheel.pauseReason ? `Paused by the Cheesemongers: ${wheel.pauseReason}` : "Paused by the Cheesemongers.",
               cta: "Trading paused",
@@ -708,6 +699,7 @@ export default async function WheelPage({
             availableTicks={bal.available}
             gate={gate}
             binary={binary}
+            multiWinner={wheel.marketType === "date"}
             title={wheel.title}
             category={wheel.category}
             icon={wheel.icon}
@@ -718,6 +710,7 @@ export default async function WheelPage({
             wheelId={wheel.id}
             binary={binary}
             fixedOutcomes={!wheel.allowAdditions}
+            marketType={wheel.marketType}
             wedges={tradeWedges.map((t) => ({ id: t.id, label: t.label, freeYes: t.freeYes, freeNo: t.freeNo }))}
           />
         )}

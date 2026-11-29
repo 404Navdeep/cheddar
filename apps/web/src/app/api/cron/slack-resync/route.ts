@@ -17,7 +17,7 @@ export async function GET(req: NextRequest) {
   } catch (e) {
     console.error("slack-resync error:", e);
     return NextResponse.json(
-      { ok: false, error: (e as Error).message },
+      { ok: false, error: "slack-resync failed" },
       { status: 500 }
     );
   }

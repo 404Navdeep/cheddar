@@ -27,12 +27,14 @@ export function LinkedActions({
   wedges,
   binary,
   fixedOutcomes = true,
+  marketType = "categorical",
 }: {
   wheelId: string;
   wedges: LinkWedge[];
   binary: boolean;
   /** False while new outcomes can still be added: only Yes + No pairs are riskless then. */
   fixedOutcomes?: boolean;
+  marketType?: string;
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
@@ -53,7 +55,7 @@ export function LinkedActions({
 
   const pairs = wedges.map((w) => ({ w, k: Math.min(w.freeYes, w.freeNo) })).filter((p) => p.k > 0);
   const n = wedges.length;
-  const sets = !binary && fixedOutcomes;
+  const sets = !binary && fixedOutcomes && marketType !== "date";
   const yesSet = sets ? Math.min(...wedges.map((w) => w.freeYes)) : 0;
   const noSet = sets ? Math.min(...wedges.map((w) => w.freeNo)) : 0;
   const fromWedge = wedges.find((w) => w.id === from) ?? withNo[0];

@@ -90,10 +90,17 @@ export interface Holding {
 
 /**
  * Smallest and largest total payout (ticks) across the ways a wheel can settle, ignoring Moldy.
- * Binary wheels: Yes or No. Multi-outcome wheels: exactly one wedge wins, every other resolves No.
+ * Binary wheels: Yes or No. Date / multi-winner wheels: each wedge can settle Yes or No independently.
+ * Single-winner multi-outcome wheels: at most one wedge wins, every other resolves No.
  */
-export function payoutRange(holdings: Holding[], binary: boolean): { min: number; max: number } {
+export function payoutRange(holdings: Holding[], binary: boolean, multiWinner = false): { min: number; max: number } {
   if (!holdings.length) return { min: 0, max: 0 };
+  if (multiWinner) {
+    return {
+      min: 0,
+      max: holdings.reduce((s, h) => s + Math.max(h.yes, h.no) * 100, 0),
+    };
+  }
   const scenarios = binary
     ? [holdings[0]!.yes * 100, holdings[0]!.no * 100]
     : holdings.map((win) => holdings.reduce((s, h) => s + (h.wedgeId === win.wedgeId ? h.yes : h.no) * 100, 0));

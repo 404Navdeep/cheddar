@@ -68,30 +68,46 @@ export async function proposeSettlement(db: AnyDb, input: ProposeSettlementInput
       throw new ExchangeError("INVALID", "only wedge_wins names a single winning wedge");
     }
 
+    let eventDate: Date | null = null;
+    let winningWedgeIds: string[] | null = null;
+
     if (input.outcome === "date") {
       if (!input.eventDate) throw new ExchangeError("INVALID", "date market settlement requires an event date");
       if (wheel.marketType !== "date") throw new ExchangeError("INVALID", "date settlement is only for date markets");
-      // Validate all event dates exist
+      eventDate = new Date(input.eventDate);
+      if (Number.isNaN(eventDate.getTime())) throw new ExchangeError("INVALID", "that event date isn't valid");
       if (ws.some((w) => !w.dateValue)) {
         throw new ExchangeError("INVALID", "all date outcomes must have a date_value set");
       }
-    }
-
-    if (input.outcome === "all_no" && ws.length !== 1) {
-      throw new ExchangeError("INVALID", "all_no is only for a yes/no wheel");
+      if (input.winningWedgeIds) {
+        const deduped = [...new Set(input.winningWedgeIds)];
+        if (deduped.some((id) => !wedgeIds.includes(id))) {
+          throw new ExchangeError("INVALID", "winning outcomes must belong to this wheel");
+        }
+        winningWedgeIds = deduped;
+      } else {
+        winningWedgeIds = ws
+          .filter((w) => w.dateValue && new Date(w.dateValue) >= eventDate!)
+          .map((w) => w.id);
+      }
+    } else if (input.eventDate) {
+      throw new ExchangeError("INVALID", "only date settlements take an event date");
     }
 
     if (input.outcome === "all_yes") {
       if (ws.length <= 1) throw new ExchangeError("INVALID", "all_yes requires multiple outcomes");
     }
 
-    if (input.outcome === "date" && input.eventDate) {
-      if (!input.winningWedgeIds) {
-        const eventDt = new Date(input.eventDate);
-        input.winningWedgeIds = ws
-          .filter((w) => w.dateValue && new Date(w.dateValue) >= eventDt)
-          .map((w) => w.id);
+    if (input.outcome === "multi_yes") {
+      if (ws.length <= 1) throw new ExchangeError("INVALID", "multi_yes requires multiple outcomes");
+      const deduped = [...new Set(input.winningWedgeIds ?? [])];
+      if (!deduped.length) throw new ExchangeError("INVALID", "pick at least one winning outcome");
+      if (deduped.some((id) => !wedgeIds.includes(id))) {
+        throw new ExchangeError("INVALID", "winning outcomes must belong to this wheel");
       }
+      winningWedgeIds = deduped;
+    } else if (input.outcome !== "date" && input.winningWedgeIds?.length) {
+      throw new ExchangeError("INVALID", "winningWedgeIds is only for multi_yes or date settlements");
     }
 
     const [pending] = await tx
@@ -108,8 +124,8 @@ export async function proposeSettlement(db: AnyDb, input: ProposeSettlementInput
         proposerId: input.proposerId,
         outcome: input.outcome,
         winningWedgeId: input.winningWedgeId ?? null,
-        winningWedgeIds: input.winningWedgeIds ?? null,
-        eventDate: input.eventDate ? new Date(input.eventDate) : null,
+        winningWedgeIds,
+        eventDate,
         evidence,
       })
       .returning();
@@ -125,8 +141,8 @@ export async function proposeSettlement(db: AnyDb, input: ProposeSettlementInput
         slug: wheel.slug,
         outcome: input.outcome,
         winningWedgeId: input.winningWedgeId ?? null,
-        winningWedgeIds: input.winningWedgeIds ?? null,
-        eventDate: input.eventDate ?? null,
+        winningWedgeIds,
+        eventDate: eventDate?.toISOString() ?? null,
       },
     });
     return s!;
@@ -210,8 +226,8 @@ export async function approveSettlement(
       if (s.outcome === "moldy") {
         result = "moldy";
       } else if (s.outcome === "date") {
-        // Date market: use explicit winningWedgeIds if provided, otherwise fall back to event_date comparison
-        if (s.winningWedgeIds && s.winningWedgeIds.length > 0) {
+        // Date market: use explicit winningWedgeIds if stored (even if empty), else fall back to event_date comparison.
+        if (s.winningWedgeIds != null) {
           result = winningWedgeIds.has(w.id) ? "resolved_yes" : "resolved_no";
         } else {
           result = w.dateValue && eventDate && new Date(w.dateValue) >= eventDate ? "resolved_yes" : "resolved_no";

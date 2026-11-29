@@ -266,15 +266,35 @@ async function SettlementsTab({ me }: { me: SessionUser }) {
   if (!rows.length) return <Empty>Nothing ripening.</Empty>;
   return (
     <div className="space-y-3">
-      {rows.map(({ s, wheel, proposer, wedgeLabel, preview }) => {
+      {rows.map(({ s, wheel, proposer, wedgeLabel, winningLabels, preview }) => {
         const result =
           s.outcome === "moldy"
             ? "Moldy: every share pays 0.50 Lc"
             : s.outcome === "all_no"
               ? "Resolves No"
-              : wedgeLabel === "Yes"
-                ? "Resolves Yes"
-                : `${wedgeLabel} wins, every other outcome resolves No`;
+              : s.outcome === "all_yes"
+                ? "All outcomes resolve Yes"
+                : s.outcome === "multi_yes" || s.outcome === "date"
+                  ? winningLabels.length > 0
+                    ? `${winningLabels.join(", ")} resolve Yes; all others No`
+                    : "All outcomes resolve No"
+                  : wedgeLabel === "Yes"
+                    ? "Resolves Yes"
+                    : `${wedgeLabel} wins, every other outcome resolves No`;
+        const outcomeLabel =
+          s.outcome === "moldy"
+            ? "Moldy (void, 50/50)"
+            : s.outcome === "all_no"
+              ? "No"
+              : s.outcome === "all_yes"
+                ? "All Yes"
+                : s.outcome === "multi_yes" || s.outcome === "date"
+                  ? winningLabels.length > 0
+                    ? `${winningLabels.join(", ")} (Yes)`
+                    : "None (All No)"
+                  : wedgeLabel === "Yes"
+                    ? "Yes"
+                    : `${wedgeLabel} wins`;
         return (
         <article key={s.id} className="rounded-xl border border-line bg-surface p-4">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -286,16 +306,7 @@ async function SettlementsTab({ me }: { me: SessionUser }) {
             </span>
           </div>
           <p className="mt-2 text-sm">
-            Outcome:{" "}
-            <strong>
-              {s.outcome === "moldy"
-                ? "Moldy (void, 50/50)"
-                : s.outcome === "all_no"
-                  ? "No"
-                  : wedgeLabel === "Yes"
-                    ? "Yes"
-                    : `${wedgeLabel} wins`}
-            </strong>
+            Outcome: <strong>{outcomeLabel}</strong>
           </p>
           <div className="mt-2 rounded-lg bg-surface-2 p-3 text-sm">
             <div className="mb-1 text-xs font-semibold text-muted">Close request · only Cheesemongers see this</div>

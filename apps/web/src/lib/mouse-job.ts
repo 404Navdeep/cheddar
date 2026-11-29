@@ -1,6 +1,6 @@
 import "server-only";
 import { eq, wedges } from "@cheddar/db";
-import { mouseWheelIds, requoteWheel } from "@cheddar/exchange";
+import { haltPassedDateWedges, mouseWheelIds, requoteWheel } from "@cheddar/exchange";
 import { getDb, getExchange } from "./db";
 
 type Globals = {
@@ -46,9 +46,11 @@ export async function requoteForWedge(wedgeId: string): Promise<void> {
   if (w) await requote(w.wheelId);
 }
 
-/** Re-quote every wheel The Mouse quotes on (or still has orders on). */
+/** Re-quote every wheel The Mouse quotes on (or still has orders on), after halting any passed date wedges. */
 export async function requoteAll(): Promise<number> {
-  const ids = await mouseWheelIds(await getDb());
+  const db = await getDb();
+  await haltPassedDateWedges(db, { actorId: null });
+  const ids = await mouseWheelIds(db);
   for (const id of ids) await requote(id);
   return ids.length;
 }

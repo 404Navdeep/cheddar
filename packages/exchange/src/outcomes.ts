@@ -8,7 +8,7 @@
  * existing wedge to resolve No. The Mouse carves the new outcome's starting chance out of the
  * others in proportion, so its prices still add up to 100%.
  */
-import { and, asc, eq, outcomeRequests, positions, sql, users, wedges, wheels, type Tx, type AnyDb } from "@cheddar/db";
+import { and, asc, eq, inArray, outcomeRequests, positions, sql, users, wedges, wheels, type Tx, type AnyDb } from "@cheddar/db";
 import { ensureMouse } from "./churn";
 import { ExchangeError, runTx } from "./errors";
 import { anchorFor, outcomeKeys, payoffs, type Holding } from "./lmsr";
@@ -33,10 +33,15 @@ function startChance(p: number | undefined, n: number): number {
 }
 
 /** Insert the wedge and re-anchor The Mouse. The wheel row must already be locked. */
-async function addOutcomeInTx(tx: Tx, wheelId: string, label: string, chance?: number) {
+async function addOutcomeInTx(tx: Tx, wheelId: string, label: string, chance?: number, dateValue?: Date | null) {
   const [w] = await tx.select().from(wheels).where(eq(wheels.id, wheelId));
   if (!w) throw new ExchangeError("NOT_FOUND", "wheel not found");
   if (w.status !== "open") throw new ExchangeError("INVALID", "outcomes can only be added while the wheel is open");
+  if (w.marketType === "date") {
+    if (!(dateValue instanceof Date) || Number.isNaN(dateValue.getTime())) {
+      throw new ExchangeError("INVALID", "new outcomes on a date market need a valid date");
+    }
+  }
   const ws = await tx.select().from(wedges).where(eq(wedges.wheelId, wheelId)).orderBy(asc(wedges.sortOrder), asc(wedges.createdAt));
   if (ws.length < 2) throw new ExchangeError("INVALID", "a Yes/No wheel can't get more outcomes");
   if (ws.length >= MAX_WEDGES) throw new ExchangeError("INVALID", `a wheel can have at most ${MAX_WEDGES} outcomes`);
@@ -47,7 +52,7 @@ async function addOutcomeInTx(tx: Tx, wheelId: string, label: string, chance?: n
   const sortOrder = Math.max(...ws.map((x) => x.sortOrder)) + 1;
   const [wedge] = await tx
     .insert(wedges)
-    .values({ wheelId, label, sortOrder })
+    .values({ wheelId, label, sortOrder, dateValue: w.marketType === "date" ? dateValue! : null })
     .returning();
 
   if (w.liquidity > 0 && w.mmAnchor) {
@@ -56,7 +61,7 @@ async function addOutcomeInTx(tx: Tx, wheelId: string, label: string, chance?: n
     const pos = await tx
       .select()
       .from(positions)
-      .where(and(eq(positions.userId, mouse.id), sql`${positions.wedgeId} IN (${sql.join(oldIds.map((id) => sql`${id}`), sql`, `)})`));
+      .where(and(eq(positions.userId, mouse.id), inArray(positions.wedgeId, oldIds)));
     const holdings = new Map<string, Holding>(pos.map((p) => [p.wedgeId, { yes: p.yesShares, no: p.noShares }]));
     const before = mousePrices(w, oldIds, holdings);
     const ids = [...oldIds, wedge!.id];
@@ -74,13 +79,13 @@ async function addOutcomeInTx(tx: Tx, wheelId: string, label: string, chance?: n
 /** A Cheesemonger adds an outcome to a live multi-outcome wheel directly. */
 export async function addOutcome(
   db: AnyDb,
-  input: { wheelId: string; actorId: string; label: string; startChance?: number },
+  input: { wheelId: string; actorId: string; label: string; startChance?: number; dateValue?: Date | null },
 ) {
   const label = cleanLabel(input.label);
   return runTx(db, async (tx) => {
     await requireCheesemonger(tx, input.actorId, "add outcomes");
     await tx.select({ id: wheels.id }).from(wheels).where(eq(wheels.id, input.wheelId)).for("update");
-    const r = await addOutcomeInTx(tx, input.wheelId, label, input.startChance);
+    const r = await addOutcomeInTx(tx, input.wheelId, label, input.startChance, input.dateValue);
     await logEvent(tx, {
       actorId: input.actorId,
       action: "outcome.add",
@@ -136,7 +141,7 @@ export async function requestOutcome(db: AnyDb, input: { wheelId: string; userId
 
 export async function reviewOutcomeRequest(
   db: AnyDb,
-  input: { requestId: string; reviewerId: string; approve: boolean; note?: string; label?: string; startChance?: number },
+  input: { requestId: string; reviewerId: string; approve: boolean; note?: string; label?: string; startChance?: number; dateValue?: Date | null },
   opts: ReviewOptions = {},
 ) {
   const now = (opts.now ?? (() => new Date()))();
@@ -160,7 +165,7 @@ export async function reviewOutcomeRequest(
     await tx.select({ id: wheels.id }).from(wheels).where(eq(wheels.id, r.wheelId)).for("update");
     // The Cheesemonger may tidy the label up before adding it.
     const label = input.label?.trim() ? cleanLabel(input.label) : r.label;
-    const added = await addOutcomeInTx(tx, r.wheelId, label, input.startChance);
+    const added = await addOutcomeInTx(tx, r.wheelId, label, input.startChance, input.dateValue);
     await tx
       .update(outcomeRequests)
       .set({ ...done, status: "approved", wedgeId: added.wedge.id, label })
@@ -186,6 +191,8 @@ export interface WheelEdit {
   allowAdditions?: boolean;
   /** Renames, by wedge id. Outcomes can't be removed once people may hold them. */
   labels?: Record<string, string>;
+  /** Updated date instants, by wedge id (date markets only). */
+  dateValues?: Record<string, Date>;
 }
 
 /** A Cheesemonger edits a live (or ripening) wheel. */
@@ -236,6 +243,21 @@ export async function updateWheel(
       for (const r of renames) await tx.update(wedges).set({ label: r.to }).where(eq(wedges.id, r.id));
     }
 
+    let dateChanges = 0;
+    if (w.marketType === "date" && f.dateValues) {
+      for (const [id, d] of Object.entries(f.dateValues)) {
+        const wedge = ws.find((x) => x.id === id);
+        if (!wedge) throw new ExchangeError("INVALID", "that outcome isn't on this wheel");
+        if (!(d instanceof Date) || Number.isNaN(d.getTime())) {
+          throw new ExchangeError("INVALID", "one of the outcome dates isn't valid");
+        }
+        if ((wedge.dateValue?.getTime() ?? null) !== d.getTime()) {
+          await tx.update(wedges).set({ dateValue: d }).where(eq(wedges.id, id));
+          dateChanges++;
+        }
+      }
+    }
+
     const [updated] = await tx
       .update(wheels)
       .set({
@@ -251,7 +273,7 @@ export async function updateWheel(
       ...(Object.keys(next) as (keyof typeof next)[]).filter((k) => (w[k] ?? null) !== (next[k] ?? null)),
       ...((w.closesAt?.getTime() ?? null) !== (closesAt?.getTime() ?? null) ? ["closesAt"] : []),
       ...(w.allowAdditions !== allowAdditions ? ["allowAdditions"] : []),
-      ...(renames.length ? ["outcomes"] : []),
+      ...(renames.length || dateChanges ? ["outcomes"] : []),
     ];
     await logEvent(tx, {
       actorId: input.editorId,

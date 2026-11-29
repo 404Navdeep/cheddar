@@ -164,7 +164,7 @@ describe("Ripening", () => {
     const base = { wheelId: wheel.id, proposerId: creator.id, evidence: "x" };
 
     expect(await code(proposeSettlement(db, { ...base, proposerId: yes.id, outcome: "moldy" }))).toBe("FORBIDDEN");
-    expect(await code(proposeSettlement(db, { ...base, outcome: "all_no" }))).toBe("INVALID"); // multi-outcome
+    expect(await code(proposeSettlement(db, { ...base, outcome: "all_no", winningWedgeId: w!.id }))).toBe("INVALID");
     expect(await code(proposeSettlement(db, { ...base, outcome: "wedge_wins", winningWedgeId: other.wedges[0]!.id }))).toBe("INVALID");
     expect(await code(proposeSettlement(db, { ...base, outcome: "wedge_wins" }))).toBe("INVALID");
     expect(await code(proposeSettlement(db, { ...base, outcome: "moldy", evidence: "  " }))).toBe("INVALID");
@@ -229,5 +229,84 @@ describe("Proposals", () => {
     await withdrawProposal(db, { proposalId: p2.id, proposerId: creator.id });
     expect(await db.select().from(wheels)).toHaveLength(0);
     expect(await db.select().from(orders)).toHaveLength(0);
+  });
+
+  it("supports multi_yes, all_yes, all_no, and date settlements and validates dateValues/inputs", async () => {
+    const { creator, monger, monger2, yes, no } = await people();
+    // Invalid proposal dateValues are rejected cleanly.
+    await expect(
+      submitProposal(db, {
+        proposerId: creator.id,
+        title: "Launch date",
+        resolutionCriteria: "Ships by date",
+        outcomes: ["Jan 1", "Feb 1"],
+        dateValues: [new Date("2030-01-01T00:00:00Z")],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID" });
+    await expect(
+      submitProposal(db, {
+        proposerId: creator.id,
+        title: "Launch date",
+        resolutionCriteria: "Ships by date",
+        outcomes: ["Jan 1", "Feb 1"],
+        dateValues: [new Date("2030-01-01T00:00:00Z"), new Date("invalid")],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID" });
+
+    // 1) Multi-outcome non-date wheel with all_no and multi_yes + all_yes settlements passing audit().
+    const multiA = await makeWheel(db, creator.id, ["A", "B", "C"]);
+    await trade(multiA.wedges[0]!.id, yes.id, no.id, 60, 2);
+    const sAllNo = await proposeSettlement(db, {
+      wheelId: multiA.wheel.id,
+      proposerId: monger.id,
+      outcome: "all_no",
+      evidence: "none happened",
+    });
+    await approveSettlement(db, { settlementId: sAllNo.id, reviewerId: monger2.id });
+
+    const multiB = await makeWheel(db, creator.id, ["X", "Y", "Z"]);
+    await trade(multiB.wedges[0]!.id, yes.id, no.id, 50, 2);
+    await trade(multiB.wedges[1]!.id, yes.id, no.id, 50, 2);
+    // Reject mismatched outcome extras.
+    await expect(
+      proposeSettlement(db, {
+        wheelId: multiB.wheel.id,
+        proposerId: monger.id,
+        outcome: "all_yes",
+        winningWedgeIds: [multiB.wedges[0]!.id],
+        evidence: "bad extra",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID" });
+    const sMulti = await proposeSettlement(db, {
+      wheelId: multiB.wheel.id,
+      proposerId: monger.id,
+      outcome: "multi_yes",
+      winningWedgeIds: [multiB.wedges[0]!.id, multiB.wedges[1]!.id],
+      evidence: "X and Y won",
+    });
+    await approveSettlement(db, { settlementId: sMulti.id, reviewerId: monger2.id });
+
+    // 2) Date market proposal + date settlement (with audit() clean afterwards).
+    const pDate = await submitProposal(db, {
+      proposerId: creator.id,
+      title: "When does it launch?",
+      resolutionCriteria: "First public release",
+      outcomes: ["By Mar 1", "By Apr 1"],
+      dateValues: [new Date("2030-03-01T23:59:00Z"), new Date("2030-04-01T23:59:00Z")],
+    });
+    const { wheel: dWheel, wedges: dWedges } = await approveProposal(db, { proposalId: pDate.id, reviewerId: monger.id });
+    expect(dWheel.marketType).toBe("date");
+    await trade(dWedges[1]!.id, yes.id, no.id, 80, 3);
+    const sDate = await proposeSettlement(db, {
+      wheelId: dWheel.id,
+      proposerId: creator.id,
+      outcome: "date",
+      eventDate: "2030-03-15T12:00:00Z",
+      winningWedgeIds: [dWedges[1]!.id],
+      evidence: "Launched Mar 15",
+    });
+    const rep = await approveSettlement(db, { settlementId: sDate.id, reviewerId: monger2.id });
+    expect(rep.find((r) => r.wedgeId === dWedges[0]!.id)!.result).toBe("resolved_no");
+    expect(rep.find((r) => r.wedgeId === dWedges[1]!.id)!.result).toBe("resolved_yes");
   });
 });

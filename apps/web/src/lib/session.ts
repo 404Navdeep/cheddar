@@ -2,7 +2,7 @@ import "server-only";
 import { cache } from "react";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { and, eq, gt, mouseFunders, sessions, users } from "@cheddar/db";
+import { and, eq, gt, lt, mouseFunders, sessions, users } from "@cheddar/db";
 import { getDb } from "./db";
 import { randomToken, sha256 } from "./crypto";
 import { secureCookies } from "./env";
@@ -32,9 +32,13 @@ export interface SessionUser {
 /** Call from a route handler or server action. */
 export async function createSession(userId: string): Promise<void> {
   const token = randomToken(32);
-  const expiresAt = new Date(Date.now() + TTL_MS);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + TTL_MS);
   const db = await getDb();
   await db.insert(sessions).values({ idHash: sha256(token), userId, expiresAt });
+  if (Math.random() < 0.02) {
+    await db.delete(sessions).where(lt(sessions.expiresAt, now));
+  }
   (await cookies()).set(COOKIE, token, {
     httpOnly: true,
     secure: secureCookies,

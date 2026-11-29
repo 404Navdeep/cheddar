@@ -5,6 +5,7 @@ import {
   Exchange,
   addCategory,
   grantLatta,
+  haltPassedDateWedges,
   removeCategory,
   setCategoryIcon,
   ExchangeError,
@@ -255,5 +256,36 @@ describe("Grants", () => {
     const log = await db.select().from(auditLog).where(eq(auditLog.action, "grant.lc"));
     expect(log).toHaveLength(1);
     // the afterEach hook runs the full audit, which now includes the grant checks
+  });
+});
+
+describe("haltPassedDateWedges", () => {
+  it("scopes halting by wheelId when provided and halts all passed date wedges otherwise", async () => {
+    const { monger } = await world();
+    const p1 = await submitProposal(db, {
+      proposerId: monger.id,
+      title: "Date 1",
+      resolutionCriteria: "R",
+      outcomes: ["Past 1", "Future 1"],
+      dateValues: [new Date("2030-01-01T00:00:00Z"), new Date("2035-01-01T00:00:00Z")],
+    });
+    const p2 = await submitProposal(db, {
+      proposerId: monger.id,
+      title: "Date 2",
+      resolutionCriteria: "R",
+      outcomes: ["Past 2", "Future 2"],
+      dateValues: [new Date("2030-01-01T00:00:00Z"), new Date("2035-01-01T00:00:00Z")],
+    });
+    const w1 = await approveProposal(db, { proposalId: p1.id, reviewerId: monger.id }, { allowSelfReview: true });
+    const w2 = await approveProposal(db, { proposalId: p2.id, reviewerId: monger.id }, { allowSelfReview: true });
+    // Force dateValue into the past for the first wedge of each wheel.
+    const past = new Date(Date.now() - 86_400_000);
+    await db.execute(sql`UPDATE wedges SET date_value = ${past} WHERE id IN (${w1.wedges[0]!.id}, ${w2.wedges[0]!.id})`);
+
+    const scoped = await haltPassedDateWedges(db, { actorId: monger.id, wheelId: w1.wheel.id });
+    expect(scoped).toEqual({ halted: 1, wheelIds: [w1.wheel.id] });
+
+    const globalRun = await haltPassedDateWedges(db, { actorId: null });
+    expect(globalRun).toEqual({ halted: 1, wheelIds: [w2.wheel.id] });
   });
 });

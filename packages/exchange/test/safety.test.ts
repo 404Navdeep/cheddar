@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { auditLog, createPgliteDb, eq, reports, users, type AnyDb } from "@cheddar/db";
-import { RATES, humanWait, renameUser, resolveReport, submitReport, takeRate } from "../src/index";
+import { RATES, humanWait, renameUser, resolveReport, slackUserIds, submitReport, takeRate } from "../src/index";
 import { makeUser, makeWheel } from "./helpers";
 
 let db: AnyDb;
@@ -106,5 +106,16 @@ describe("renaming", () => {
     const log = (await db.select().from(auditLog)).filter((l) => l.action === "user.rename");
     expect(log).toHaveLength(1);
     expect(log[0]!.details).toMatchObject({ from: "alice", to: "Nice Name" });
+  });
+});
+
+describe("slackUserIds", () => {
+  it("handles empty, single, and multiple onlyIds cleanly", async () => {
+    const a = await makeUser(db, "alice", { slackId: "U_ALICE" });
+    const b = await makeUser(db, "bob", { slackId: "U_BOB" });
+    await makeUser(db, "carol", { slackId: null });
+    expect(await slackUserIds(db, { onlyIds: [] })).toEqual([]);
+    const pair = await slackUserIds(db, { onlyIds: [a.id, b.id] });
+    expect(pair.sort()).toEqual(["U_ALICE", "U_BOB"]);
   });
 });

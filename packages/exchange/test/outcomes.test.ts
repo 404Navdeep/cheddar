@@ -186,4 +186,47 @@ describe("editing live wheels", () => {
       updateWheel(db, { wheelId: wheel.id, editorId: monger.id, fields: { title: "x", resolutionCriteria: "y", labels: { [ws[0]!.id]: "a" } } }),
     ).rejects.toMatchObject({ code: "INVALID" });
   });
+
+  it("blocks whole-wheel merge/convert on date markets and validates date additions/edits", async () => {
+    const monger = await makeUser(db, "monger", { isCheesemonger: true });
+    const alice = await makeUser(db, "alice");
+    await fund(db, alice.id, 10_000);
+    const p = await submitProposal(db, {
+      proposerId: alice.id,
+      title: "Launch dates",
+      resolutionCriteria: "By date",
+      outcomes: ["By May 1", "By Jun 1"],
+      dateValues: [new Date("2030-05-01T23:59:00Z"), new Date("2030-06-01T23:59:00Z")],
+    });
+    const { wheel, wedges: ws } = await approveProposal(db, { proposalId: p.id, reviewerId: monger.id }, self);
+    for (const w of ws) await ex.placeOrder({ userId: alice.id, wedgeId: w.id, outcome: "YES", side: "BUY", price: 50, qty: 1 });
+    await ex.placeOrder({ userId: alice.id, wedgeId: ws[0]!.id, outcome: "NO", side: "BUY", price: 50, qty: 1 });
+    // Now Alice has shares, whole-wheel ops remain forbidden on date markets:
+    await expect(mergeYesSet(db, { userId: alice.id, wheelId: wheel.id, shares: 1 })).rejects.toMatchObject({ code: "INVALID" });
+    await expect(convertNo(db, { userId: alice.id, wheelId: wheel.id, wedgeIds: [ws[0]!.id], shares: 1 })).rejects.toMatchObject({ code: "INVALID" });
+
+    // Adding an outcome to a date wheel requires a valid dateValue.
+    await expect(addOutcome(db, { wheelId: wheel.id, actorId: monger.id, label: "By Jul 1" })).rejects.toMatchObject({ code: "INVALID" });
+    const added = await addOutcome(db, {
+      wheelId: wheel.id,
+      actorId: monger.id,
+      label: "By Jul 1",
+      dateValue: new Date("2030-07-01T23:59:00Z"),
+    });
+    expect(added.wedge.label).toBe("By Jul 1");
+
+    // updateWheel updates dateValues on a live date wheel.
+    const moved = new Date("2030-05-15T23:59:00Z");
+    await updateWheel(db, {
+      wheelId: wheel.id,
+      editorId: monger.id,
+      fields: {
+        title: "Launch dates",
+        resolutionCriteria: "By date",
+        dateValues: { [ws[0]!.id]: moved },
+      },
+    });
+    const [updatedWedge] = await db.select().from(wedges).where(eq(wedges.id, ws[0]!.id));
+    expect(updatedWedge!.dateValue?.getTime()).toBe(moved.getTime());
+  });
 });

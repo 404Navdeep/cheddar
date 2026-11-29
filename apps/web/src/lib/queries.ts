@@ -106,12 +106,12 @@ async function wedgeViews(wheelIds: string[]): Promise<Map<string, WedgeView[]>>
              (COALESCE(SUM(ABS(l.cash)), 0) / 2)::text AS v,
              (COALESCE(SUM(ABS(l.cash)) FILTER (WHERE t.created_at > now() - interval '24 hours'), 0) / 2)::text AS v24
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id
-      WHERE t.wedge_id IN (${idList(ids)})
+      WHERE t.wedge_id IN (${idList(ids)}) AND t.undone_at IS NULL
       GROUP BY t.wedge_id`) as unknown as Promise<Rows<{ wedge_id: string; v: string; v24: string }>>,
     db.execute(sql`
       SELECT DISTINCT ON (wedge_id) wedge_id, yes_price
       FROM trades
-      WHERE wedge_id IN (${idList(ids)}) AND created_at <= now() - interval '24 hours'
+      WHERE wedge_id IN (${idList(ids)}) AND undone_at IS NULL AND created_at <= now() - interval '24 hours'
       ORDER BY wedge_id, created_at DESC`) as unknown as Promise<Rows<{ wedge_id: string; yes_price: number }>>,
   ]);
   const top = new Map(tops.map((t) => [t.wedgeId, t]));
@@ -185,8 +185,14 @@ export async function listWheels(
     .select()
     .from(wheels)
     .where(and(...conds))
-    .orderBy(done ? sql`${wheels.resolvedAt} DESC NULLS LAST` : desc(wheels.createdAt))
-    .limit(200);
+    .orderBy(
+      done
+        ? sql`${wheels.resolvedAt} DESC NULLS LAST`
+        : opts.sort === "closing"
+          ? sql`${wheels.closesAt} ASC NULLS LAST`
+          : desc(wheels.createdAt),
+    )
+    .limit(done || opts.sort === "new" || opts.sort === "closing" ? (opts.limit ?? 200) : 1000);
   const wv = await wedgeViews(ws.map((w) => w.id));
   const views = ws.map((w) => toWheelView(w, wv.get(w.id) ?? []));
   if (done) return opts.limit ? views.slice(0, opts.limit) : views;
@@ -252,7 +258,7 @@ export async function getWheel(slug: string) {
       ? db
           .select({ wedgeId: trades.wedgeId, yesPrice: trades.yesPrice, at: trades.createdAt })
           .from(trades)
-          .where(inArray(trades.wedgeId, ids))
+          .where(and(inArray(trades.wedgeId, ids), sql`${trades.undoneAt} IS NULL`))
           .orderBy(asc(trades.createdAt))
           .limit(5_000)
       : Promise.resolve([]),
@@ -457,17 +463,58 @@ export async function pendingSettlements() {
       FROM settlements s
       LEFT JOIN LATERAL (
         SELECT p.user_id,
-               CASE WHEN s.outcome = 'moldy' THEN (p.yes_shares + p.no_shares) * 50
-                    WHEN s.outcome = 'wedge_wins' AND p.wedge_id = s.winning_wedge_id THEN p.yes_shares * 100
-                    ELSE p.no_shares * 100 END AS pay
+               CASE
+                 WHEN s.outcome = 'moldy' THEN (p.yes_shares + p.no_shares) * 50
+                 WHEN s.outcome = 'all_yes' THEN p.yes_shares * 100
+                 WHEN s.outcome = 'all_no' THEN p.no_shares * 100
+                 WHEN s.outcome = 'wedge_wins' THEN
+                   CASE WHEN p.wedge_id = s.winning_wedge_id THEN p.yes_shares * 100 ELSE p.no_shares * 100 END
+                 WHEN s.outcome IN ('multi_yes', 'date') THEN
+                   CASE
+                     WHEN s.winning_wedge_ids IS NOT NULL THEN
+                       CASE WHEN EXISTS (
+                         SELECT 1 FROM jsonb_array_elements_text(s.winning_wedge_ids) wid WHERE wid = p.wedge_id::text
+                       ) THEN p.yes_shares * 100 ELSE p.no_shares * 100 END
+                     WHEN w.date_value IS NOT NULL AND s.event_date IS NOT NULL AND w.date_value >= s.event_date THEN p.yes_shares * 100
+                     ELSE p.no_shares * 100
+                   END
+                 ELSE 0
+               END AS pay
         FROM positions p JOIN wedges w ON w.id = p.wedge_id
         WHERE w.wheel_id = s.wheel_id
       ) x ON true
       WHERE s.status = 'pending'
       GROUP BY s.id`) as unknown as Promise<{ rows: { id: string; paid: string; holders: number }[] }>,
   ]);
+  const wheelIds = [...new Set(rows.map((r) => r.wheel.id))];
+  const allWedges = wheelIds.length
+    ? await db
+        .select({ id: wedges.id, wheelId: wedges.wheelId, label: wedges.label, dateValue: wedges.dateValue })
+        .from(wedges)
+        .where(inArray(wedges.wheelId, wheelIds))
+    : [];
+  const wedgesByWheel = new Map<string, typeof allWedges>();
+  for (const w of allWedges) {
+    const list = wedgesByWheel.get(w.wheelId) ?? [];
+    list.push(w);
+    wedgesByWheel.set(w.wheelId, list);
+  }
   const byId = new Map(previews.rows.map((r) => [r.id, { paidTicks: Number(r.paid), holders: Number(r.holders) }]));
-  return rows.map((r) => ({ ...r, preview: byId.get(r.s.id) ?? { paidTicks: 0, holders: 0 } }));
+  return rows.map((r) => {
+    const ws = wedgesByWheel.get(r.wheel.id) ?? [];
+    let winningLabels: string[] = [];
+    if (r.s.outcome === "multi_yes" || r.s.outcome === "date") {
+      if (r.s.winningWedgeIds != null) {
+        const set = new Set(r.s.winningWedgeIds);
+        winningLabels = ws.filter((w) => set.has(w.id)).map((w) => w.label);
+      } else if (r.s.eventDate) {
+        winningLabels = ws
+          .filter((w) => w.dateValue && w.dateValue.getTime() >= r.s.eventDate!.getTime())
+          .map((w) => w.label);
+      }
+    }
+    return { ...r, winningLabels, preview: byId.get(r.s.id) ?? { paidTicks: 0, holders: 0 } };
+  });
 }
 
 export async function activeFunders() {
@@ -671,7 +718,7 @@ export async function costBasis(userId: string): Promise<Map<string, { bought: n
   const r = (await db.execute(sql`
     SELECT t.wedge_id, l.outcome, SUM(l.shares)::int AS bought, SUM(-l.cash)::text AS cost
     FROM trade_legs l JOIN trades t ON t.id = l.trade_id
-    WHERE l.user_id = ${userId} AND l.shares > 0
+    WHERE l.user_id = ${userId} AND l.shares > 0 AND t.undone_at IS NULL
     GROUP BY t.wedge_id, l.outcome`)) as unknown as { rows: { wedge_id: string; outcome: string; bought: number; cost: string }[] };
   return new Map(r.rows.map((x) => [`${x.wedge_id}:${x.outcome}`, { bought: Number(x.bought), cost: Number(x.cost) }]));
 }
@@ -686,7 +733,7 @@ export async function settledHistory(userId: string) {
     WITH traded AS (
       SELECT t.wedge_id, SUM(l.cash) AS cash
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id
-      WHERE l.user_id = ${userId}
+      WHERE l.user_id = ${userId} AND t.undone_at IS NULL
       GROUP BY t.wedge_id
     ), paid AS (
       SELECT e.wedge_id, SUM(l.amount) AS amount
@@ -823,7 +870,7 @@ export async function leaderboardStats(metric: LeaderMetric, period: LeaderPerio
     WITH vol AS (
       SELECT l.user_id, SUM(ABS(l.cash)) AS v
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id
-      WHERE t.created_at >= ${since}
+      WHERE t.created_at >= ${since} AND t.undone_at IS NULL
       GROUP BY l.user_id
     ), settled AS (
       SELECT w.id FROM wedges w JOIN wheels wh ON wh.id = w.wheel_id
@@ -831,7 +878,7 @@ export async function leaderboardStats(metric: LeaderMetric, period: LeaderPerio
     ), cash AS (
       SELECT l.user_id, SUM(l.cash) AS c
       FROM trade_legs l JOIN trades t ON t.id = l.trade_id
-      WHERE t.wedge_id IN (SELECT id FROM settled)
+      WHERE t.wedge_id IN (SELECT id FROM settled) AND t.undone_at IS NULL
       GROUP BY l.user_id
     ), paid AS (
       SELECT a.user_id, SUM(ll.amount) AS p
@@ -877,6 +924,7 @@ export async function biggestWins(period: LeaderPeriod, limit = 8) {
       FROM (
         SELECT l.user_id, w.wheel_id, l.cash AS amount
         FROM trade_legs l JOIN trades t ON t.id = l.trade_id JOIN wedges w ON w.id = t.wedge_id
+        WHERE t.undone_at IS NULL
         UNION ALL
         SELECT a.user_id, w.wheel_id, ll.amount
         FROM journal_entries e
@@ -919,7 +967,7 @@ export async function userStats(userId: string) {
            COUNT(DISTINCT w.wheel_id)::int AS wheels,
            (SELECT created_at FROM users WHERE id = ${userId}) AS joined
     FROM trade_legs l JOIN trades t ON t.id = l.trade_id JOIN wedges w ON w.id = t.wedge_id
-    WHERE l.user_id = ${userId}`)) as unknown as { rows: { volume: string; wheels: number; joined: Date | null }[] };
+    WHERE l.user_id = ${userId} AND t.undone_at IS NULL`)) as unknown as { rows: { volume: string; wheels: number; joined: Date | null }[] };
   const x = r.rows[0];
   return { volumeTicks: Number(x?.volume ?? 0), wheelsTraded: Number(x?.wheels ?? 0), joined: x?.joined ? new Date(x.joined) : null };
 }
@@ -1030,7 +1078,7 @@ export async function watchPairs() {
     JOIN trades t ON t.id = a.trade_id
     JOIN users ua ON ua.id = a.user_id AND NOT ua.is_bot
     JOIN users ub ON ub.id = b.user_id AND NOT ub.is_bot
-    WHERE t.created_at > now() - interval '7 days'
+    WHERE t.created_at > now() - interval '7 days' AND t.undone_at IS NULL
     GROUP BY ua.id, ua.name, ub.id, ub.name
     HAVING COUNT(DISTINCT t.id) >= 5
     ORDER BY trades DESC
@@ -1050,7 +1098,7 @@ export async function watchLateBuys() {
     FROM settlements s
     JOIN wheels w ON w.id = s.wheel_id
     JOIN wedges wd ON wd.wheel_id = w.id
-    JOIN trades t ON t.wedge_id = wd.id AND t.created_at BETWEEN s.created_at - interval '24 hours' AND s.created_at
+    JOIN trades t ON t.wedge_id = wd.id AND t.created_at BETWEEN s.created_at - interval '24 hours' AND s.created_at AND t.undone_at IS NULL
     JOIN trade_legs l ON l.trade_id = t.id AND l.shares > 0
     JOIN users u ON u.id = l.user_id AND NOT u.is_bot
     WHERE s.status IN ('pending', 'approved') AND s.created_at > now() - interval '30 days'

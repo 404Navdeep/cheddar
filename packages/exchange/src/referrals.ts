@@ -11,7 +11,7 @@
  *  - suspended accounts and bots never earn, and nobody can invite themselves.
  */
 import { randomBytes } from "node:crypto";
-import { and, desc, eq, referrals, sql, tradeLegs, users, accounts, type AnyDb, type Tx } from "@cheddar/db";
+import { and, desc, eq, isNull, referrals, sql, tradeLegs, trades, users, accounts, type AnyDb, type Tx } from "@cheddar/db";
 import { TICKS_PER_LATTA } from "./churn";
 import { runTx } from "./errors";
 import { Deltas, postEntry, userAccounts } from "./ledger";
@@ -138,7 +138,8 @@ export async function payReferralIfDue(
     const [vol] = await tx
       .select({ v: sql<string>`COALESCE(SUM(ABS(${tradeLegs.cash})), 0)::text` })
       .from(tradeLegs)
-      .where(eq(tradeLegs.userId, input.refereeId));
+      .innerJoin(trades, eq(trades.id, tradeLegs.tradeId))
+      .where(and(eq(tradeLegs.userId, input.refereeId), isNull(trades.undoneAt)));
     if (Number(vol?.v ?? 0) < cfg.minVolumeTicks) return null;
 
     const [referee] = await tx.select().from(users).where(eq(users.id, ref.refereeId));

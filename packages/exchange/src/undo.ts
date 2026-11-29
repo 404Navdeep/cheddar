@@ -7,15 +7,19 @@
  * drive any position negative - in that case the person has since traded those shares away and
  * the market can't be cleanly rewound without manual cleanup.
  */
-import { and, eq, inArray, isNull, orders, positions, sql, tradeLegs, trades, users, wedges, type AnyDb, type Tx } from "@cheddar/db";
+import { and, eq, inArray, orders, positions, sql, tradeLegs, trades, users, wedges, wheels, type AnyDb } from "@cheddar/db";
 import { ExchangeError, runTx } from "./errors";
-import { adjustPosition, collateralAccount, Deltas, postEntry, sharesDelta, userAccounts, type UserAccounts } from "./ledger";
+import { adjustPosition, collateralAccount, Deltas, lockedBalance, postEntry, userAccounts, type UserAccounts } from "./ledger";
 import { releaseOrder } from "./exchange";
 import { logEvent } from "./log";
 
 export interface UndoTradeResult {
   /** The trade that was reversed. */
   tradeId: number;
+  /** The wedge whose book was touched. */
+  wedgeId: string;
+  /** The wheel whose wedge was touched. */
+  wheelId: string;
   /** Users whose positions and/or cash were reversed (both parties of the trade). */
   users: string[];
 }
@@ -39,8 +43,17 @@ export async function undoTrade(
     if (!legs.length) throw new ExchangeError("NOT_FOUND", "trade has no legs");
 
     const wedgeId = trade.wedgeId;
-    const [wedge] = await tx.select().from(wedges).where(eq(wedges.id, wedgeId)).for("update");
-    if (!wedge) throw new ExchangeError("NOT_FOUND", "outcome not found");
+    const [wedgeRow] = await tx
+      .select({ wedge: wedges, wheelStatus: wheels.status })
+      .from(wedges)
+      .innerJoin(wheels, eq(wheels.id, wedges.wheelId))
+      .where(eq(wedges.id, wedgeId))
+      .for("update", { of: wedges });
+    if (!wedgeRow) throw new ExchangeError("NOT_FOUND", "outcome not found");
+    const wedge = wedgeRow.wedge;
+    if (wedge.status !== "open" || wedgeRow.wheelStatus !== "open") {
+      throw new ExchangeError("INVALID", "trades can only be reversed while the market is open");
+    }
 
     const orderIds = [...new Set(legs.map((l) => l.orderId))];
     const orderRows = await tx.select().from(orders).where(inArray(orders.id, orderIds)).for("update");
@@ -68,22 +81,30 @@ export async function undoTrade(
       }
     }
 
-    // Compute the target state for each order based on fills that remain (non-undone).
-    const filledRows = await tx.execute(sql`
+    // Compute the target state for each order based on fills that remain (excluding this trade).
+    const filledRows = (await tx.execute(sql`
       SELECT l.order_id AS order_id, SUM(ABS(l.shares))::int AS filled
       FROM trade_legs l
       JOIN trades t ON t.id = l.trade_id
-      WHERE l.order_id IN (${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)}) AND t.undone_at IS NULL
+      WHERE l.order_id IN (${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})
+        AND t.undone_at IS NULL
+        AND t.id <> ${trade.id}
       GROUP BY l.order_id
-    `) as unknown as { rows: { order_id: string; filled: number }[] };
+    `)) as unknown as { rows: { order_id: string; filled: number }[] };
     const filledByOrder = new Map(filledRows.rows.map((r) => [r.order_id, r.filled]));
 
     // Per-order target locked state and the delta from current DB state.
-    // Cancelled orders are left as-is — they shouldn't be relocked just because a fill is undone.
+    // Cancelled and IOC orders never rest back onto the book — IOC orders cannot remain open after execution.
     const orderTarget = new Map<string, { remaining: number; lockedTicks: number; lockedShares: number; lockedDelta: number; lockedSharesDelta: number }>();
     for (const order of orderRows) {
-      if (order.status === "cancelled") {
-        orderTarget.set(order.id, { remaining: order.remaining, lockedTicks: 0, lockedShares: 0, lockedDelta: 0, lockedSharesDelta: 0 });
+      if (order.status === "cancelled" || order.tif === "IOC") {
+        orderTarget.set(order.id, {
+          remaining: order.remaining,
+          lockedTicks: 0,
+          lockedShares: 0,
+          lockedDelta: -order.lockedTicks,
+          lockedSharesDelta: -order.lockedShares,
+        });
         continue;
       }
       const filled = filledByOrder.get(order.id) ?? 0;
@@ -117,20 +138,12 @@ export async function undoTrade(
       const target = orderTarget.get(order.id)!;
       const a = await getAcct(leg.userId);
 
-      // Cash reversal: reverse what the leg did to available.
-      // Buyer: available += lockUsed + cash during fill → reverse: available -= lockUsed + cash
-      // Seller: available += cash during fill → reverse: available -= cash
-      // Combined with lockedDelta: net change = -cash (correct for both sides).
       const lockedDelta = target.lockedDelta;
       if (leg.shares > 0) {
-        // Buyer: available -= (lockUsed + cash) for the cash part, locked handled via lockedDelta below.
-        const lockUsed = order.price * leg.shares;
-        deltas.add(a.available, -(lockUsed + cash));
-        // Adjust available so that available + locked = -cash net:
-        // available += -(lockUsed + cash) - (lockedDelta - lockUsed) = -cash - lockedDelta
-        deltas.add(a.available, -(lockedDelta - lockUsed));
+        // Buyer: undo fill's available change and relock remaining escrow if order isn't cancelled.
+        deltas.add(a.available, -cash - lockedDelta);
       } else {
-        // Seller: available -= cash; locked shares handled via position delta below.
+        // Seller: return received cash; locked shares handled via position delta below.
         deltas.add(a.available, -cash);
       }
 
@@ -157,6 +170,21 @@ export async function undoTrade(
 
     // The trade's net cash moved through the collateral account; reverse it.
     deltas.add(collateral, netCash);
+
+    // Pre-check balances in deterministic account order so an overdraft yields a clean ExchangeError.
+    const sortedLines = [...deltas.lines()].sort((a, b) => a.accountId.localeCompare(b.accountId));
+    for (const line of sortedLines) {
+      if (line.amount < 0) {
+        const have = await lockedBalance(tx, line.accountId);
+        if (have + line.amount < 0) {
+          throw new ExchangeError(
+            "INVALID",
+            "can't reverse: one of the traders no longer has enough available balance",
+          );
+        }
+      }
+    }
+
     await postEntry(
       tx,
       { kind: "trade", wedgeId, memo: `Trade reversed by a Cheesemonger (reverses trade ${trade.id})` },
@@ -167,9 +195,16 @@ export async function undoTrade(
     await tx.update(trades).set({ undoneAt: now, undoneBy: input.actorId }).where(eq(trades.id, trade.id));
 
     // Restore every order touched by the reversed trade to its target state.
-    // Cancelled orders are left untouched.
+    // Cancelled orders stay cancelled; IOC orders transition to cancelled rather than resting on the book.
     for (const order of orderRows) {
       if (order.status === "cancelled") continue;
+      if (order.tif === "IOC") {
+        await tx
+          .update(orders)
+          .set({ lockedTicks: 0, lockedShares: 0, status: "cancelled", closedAt: now })
+          .where(eq(orders.id, order.id));
+        continue;
+      }
       const target = orderTarget.get(order.id)!;
       const filledNow = target.remaining === 0;
       await tx
@@ -184,8 +219,8 @@ export async function undoTrade(
         .where(eq(orders.id, order.id));
     }
 
-    // After restoring orders, check if any open orders on this wedge now cross each other.
-    // Undoing a trade can restore a taker order that crosses resting orders placed afterward.
+    // After restoring orders, check if any open orders on this wedge now cross each other
+    // (including cross-outcome YES/NO pairs on the YES axis).
     // If so, cancel all open orders on the wedge to guarantee a clean book.
     const allOpen = await tx
       .select()
@@ -196,10 +231,6 @@ export async function undoTrade(
     if (crossed.length) {
       for (const o of crossed) {
         await releaseOrder(tx, o, "crossed_after_trade_undo", now);
-        await tx
-          .update(orders)
-          .set({ status: "cancelled", cancelReason: "crossed_after_trade_undo", closedAt: now, lockedTicks: 0, lockedShares: 0 })
-          .where(eq(orders.id, o.id));
       }
     }
 
@@ -213,28 +244,23 @@ export async function undoTrade(
       details: { tradeId: trade.id, users: involvedUsers },
     });
 
-    return { tradeId: trade.id, users: involvedUsers };
+    return { tradeId: trade.id, wedgeId, wheelId: wedge.wheelId, users: involvedUsers };
   });
 }
 
 /**
- * Check if any open orders on a wedge cross each other (buy price >= sell price
- * on the same outcome). Returns all orders if any cross, empty array otherwise.
+ * Check if any open orders on a wedge cross each other on the normalized YES axis
+ * (max bid >= min ask, where bids are BUY YES / SELL NO and asks are SELL YES / BUY NO).
+ * Returns all orders if any cross, empty array otherwise.
  */
 function detectCrossedOrders(os: typeof orders.$inferSelect[]): typeof orders.$inferSelect[] {
-  const byOutcome = new Map<"YES" | "NO", typeof orders.$inferSelect[]>();
+  let maxBidYes = -Infinity;
+  let minAskYes = Infinity;
   for (const o of os) {
-    const list = byOutcome.get(o.outcome) ?? [];
-    list.push(o);
-    byOutcome.set(o.outcome, list);
+    const yesPrice = o.outcome === "YES" ? o.price : 100 - o.price;
+    const isBid = (o.outcome === "YES" && o.side === "BUY") || (o.outcome === "NO" && o.side === "SELL");
+    if (isBid) maxBidYes = Math.max(maxBidYes, yesPrice);
+    else minAskYes = Math.min(minAskYes, yesPrice);
   }
-  for (const [, outcomeOrders] of byOutcome) {
-    const buys = outcomeOrders.filter((o) => o.side === "BUY");
-    const sells = outcomeOrders.filter((o) => o.side === "SELL");
-    if (buys.length === 0 || sells.length === 0) continue;
-    const maxBuy = Math.max(...buys.map((o) => o.price));
-    const minSell = Math.min(...sells.map((o) => o.price));
-    if (maxBuy >= minSell) return os;
-  }
-  return [];
+  return maxBidYes >= minAskYes ? os : [];
 }

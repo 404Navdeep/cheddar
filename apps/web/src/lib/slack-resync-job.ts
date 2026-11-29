@@ -60,10 +60,32 @@ async function slackPost<T>(
       method: "POST",
       headers: { "Content-Type": "application/json; charset=utf-8", Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 429 && attempt < attempts) {
       const retryAfter = Number(res.headers.get("retry-after") ?? "1");
       // Cap the wait so one slow bucket can't eat the whole function budget.
+      await sleep(Math.min(Number.isFinite(retryAfter) ? retryAfter : 1, 10) * 1000);
+      continue;
+    }
+    return (await res.json()) as SlackResponse<T>;
+  }
+}
+
+/** GET a Slack Web API method, retrying on 429 using Slack's Retry-After. */
+async function slackGet<T>(
+  method: string,
+  token: string,
+  params: URLSearchParams,
+  attempts = 4,
+): Promise<SlackResponse<T>> {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(`${SLACK_API}/${method}?${params}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 429 && attempt < attempts) {
+      const retryAfter = Number(res.headers.get("retry-after") ?? "1");
       await sleep(Math.min(Number.isFinite(retryAfter) ? retryAfter : 1, 10) * 1000);
       continue;
     }
@@ -79,13 +101,10 @@ async function listChannelMembers(token: string, channel: string): Promise<Set<s
     do {
       const params = new URLSearchParams({ channel, limit: "200" });
       if (cursor) params.set("cursor", cursor);
-      const res = await fetch(`${SLACK_API}/conversations.members?${params}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = (await res.json()) as SlackResponse<{
+      const json = await slackGet<{
         members?: string[];
         response_metadata?: { next_cursor?: string };
-      }>;
+      }>("conversations.members", token, params);
       if (!json.ok) {
         const hint = json.needed ? ` (needs scope ${json.needed})` : "";
         throw new Error(`conversations.members failed: ${json.error ?? "unknown"}${hint}`);
@@ -127,7 +146,19 @@ async function listAppUsers(db: AnyDb) {
  * `slack_channel_left` (left on purpose, never re-added). Idempotent, so it is
  * safe to run from a frequent cron.
  */
-export async function runSlackResync(): Promise<SlackResyncResult> {
+type Globals = { cheddarSlackResyncRun?: Promise<SlackResyncResult> };
+const g = globalThis as Globals;
+
+export function runSlackResync(): Promise<SlackResyncResult> {
+  if (g.cheddarSlackResyncRun) return g.cheddarSlackResyncRun;
+  const run = runSlackResyncInternal().finally(() => {
+    g.cheddarSlackResyncRun = undefined;
+  });
+  g.cheddarSlackResyncRun = run;
+  return run;
+}
+
+async function runSlackResyncInternal(): Promise<SlackResyncResult> {
   const token = env.slackBotToken;
   const channel = env.slackSyncChannelId;
   if (!token) throw new Error("Missing configuration: SLACK_BOT_TOKEN");

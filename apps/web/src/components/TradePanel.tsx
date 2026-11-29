@@ -47,6 +47,7 @@ export function TradePanel({
   availableTicks,
   gate,
   binary,
+  multiWinner = false,
   title,
   category,
   icon,
@@ -58,6 +59,7 @@ export function TradePanel({
   /** Why this viewer can't trade (and where to go), or null. */
   gate: { reason: string; href?: string; cta?: string; icon?: React.ReactNode } | null;
   binary: boolean;
+  multiWinner?: boolean;
   title: string;
   category: string | null;
   icon: string | null;
@@ -167,7 +169,7 @@ export function TradePanel({
     const holdings: Holding[] = wedges.map((w) => ({ wedgeId: w.id, yes: w.heldYes, no: w.heldNo, cost: w.costYes + w.costNo }));
     const after = withBuy(holdings, wedge.id, outcome, buyShares, buyCost);
     const paid = after.reduce((s, h) => s + h.cost, 0);
-    const { max } = payoutRange(after, binary);
+    const { max } = payoutRange(after, binary, multiWinner);
     if (max < paid) {
       warnings.push(
         `This locks in a loss. However this wheel settles, your shares here pay at most ${formatLatta(max)}, but you'll have paid ${formatLatta(paid)}.`,
@@ -226,6 +228,7 @@ export function TradePanel({
             {(["BUY", "SELL"] as const).map((s) => (
               <button
                 key={s}
+                type="button"
                 onClick={() => setSide(s)}
                 aria-pressed={side === s}
                 className={`relative text-base font-semibold transition-colors ${side === s ? "text-ink" : "text-muted hover:text-ink"}`}
@@ -259,6 +262,7 @@ export function TradePanel({
             return (
               <button
                 key={o}
+                type="button"
                 onClick={() => pickOutcome(o)}
                 aria-pressed={active}
                 className={`btn-3d flex h-12 flex-1 items-center justify-center gap-1.5 ${tone}`}
@@ -274,7 +278,7 @@ export function TradePanel({
           <div className="flex items-center justify-between gap-3">
             <span className="text-base font-medium">Limit price</span>
             <div className="flex items-center gap-1 rounded-lg bg-surface-2 p-1">
-              <button onClick={() => setPrice(Math.max(1, limitPrice - 1))} className="h-9 w-9 rounded-md text-lg font-semibold hover:bg-hover" aria-label="Lower price">
+              <button type="button" onClick={() => setPrice(Math.max(1, limitPrice - 1))} className="h-9 w-9 rounded-md text-lg font-semibold hover:bg-hover" aria-label="Lower price">
                 −
               </button>
               <div className="relative w-16">
@@ -289,7 +293,7 @@ export function TradePanel({
                 />
                 <span className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 text-sm text-muted">¢</span>
               </div>
-              <button onClick={() => setPrice(Math.min(99, limitPrice + 1))} className="h-9 w-9 rounded-md text-lg font-semibold hover:bg-hover" aria-label="Raise price">
+              <button type="button" onClick={() => setPrice(Math.min(99, limitPrice + 1))} className="h-9 w-9 rounded-md text-lg font-semibold hover:bg-hover" aria-label="Raise price">
                 +
               </button>
             </div>

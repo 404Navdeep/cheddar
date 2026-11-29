@@ -8,7 +8,7 @@
  *   SLACK_BOT_TOKEN   xoxb-… token with chat:write, im:write, users:read
  *   SLACK_WEBHOOK_URL optional incoming webhook for channel announcements
  */
-import { and, eq, sql, users, type AnyDb } from "@cheddar/db";
+import { and, inArray, sql, users, type AnyDb } from "@cheddar/db";
 
 const SLACK_API = "https://slack.com/api/chat.postMessage";
 
@@ -39,14 +39,15 @@ export async function sendSlackMessage(
       text: message.text,
       ...(message.blocks ? { blocks: message.blocks } : {}),
     }),
+    signal: AbortSignal.timeout(15_000),
   });
-  const json = (await res.json()) as {
+  const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
     channel?: string;
     ts?: string;
   };
-  return { ok: !!json.ok, error: json.error, channel: json.channel, ts: json.ts };
+  return { ok: !!json.ok, error: json.error ?? (res.ok ? undefined : `http_${res.status}`), channel: json.channel, ts: json.ts };
 }
 
 /** Convenience: send a plain text message. */
@@ -67,9 +68,10 @@ export async function slackUserIds(
     excludeIds?: string[];
   } = {},
 ): Promise<string[]> {
+  if (opts.onlyIds && opts.onlyIds.length === 0) return [];
   const conds = [sql`${users.slackId} IS NOT NULL`];
   if (opts.onlyIds?.length) {
-    conds.push(...opts.onlyIds.map((id) => eq(users.id, id)));
+    conds.push(inArray(users.id, opts.onlyIds));
   }
   const rows = await db
     .select({ id: users.id, slackId: users.slackId })

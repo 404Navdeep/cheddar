@@ -122,12 +122,12 @@ export function SettleForm({
                 <button
                   type="button"
                   onClick={() => {
-                    setChoice("all_yes");
+                    setChoice("all_no");
                     setWinningWedgeIds([]);
                   }}
-                  aria-pressed={choice === "all_yes" && winningWedgeIds.length === 0}
+                  aria-pressed={choice === "all_no"}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${
-                    choice === "all_yes" && winningWedgeIds.length === 0
+                    choice === "all_no"
                       ? "border-primary bg-primary-soft text-ink"
                       : "border-line hover:bg-hover"
                   }`}
@@ -138,11 +138,11 @@ export function SettleForm({
                   type="button"
                   onClick={() => {
                     setChoice("all_yes");
-                    setWinningWedgeIds(wedges.map((w) => w.id));
+                    setWinningWedgeIds([]);
                   }}
-                  aria-pressed={choice === "all_yes" && winningWedgeIds.length === wedges.length}
+                  aria-pressed={choice === "all_yes"}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${
-                    choice === "all_yes" && winningWedgeIds.length === wedges.length
+                    choice === "all_yes"
                       ? "border-primary bg-primary-soft text-ink"
                       : "border-line hover:bg-hover"
                   }`}
@@ -164,7 +164,7 @@ export function SettleForm({
                     choice === "all_yes" ? "border-primary bg-primary-soft text-ink" : "border-line hover:bg-hover"
                   }`}
                 >
-                  All outcomes: every date Yes (all YES)
+                  All outcomes happened (all YES)
                 </button>
                 <button
                   type="button"

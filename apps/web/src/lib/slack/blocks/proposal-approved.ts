@@ -1,46 +1,12 @@
-/**
- * Block Kit for: Proposal approved
- */
 import type { SlackBlock } from "@cheddar/exchange";
+import { env } from "@/lib/env";
+import { noticeBlocks } from "./notice";
 
 export function proposalApprovedBlocks(title: string, slug: string): SlackBlock[] {
-  return [
-    {
-			"type": "container",
-			"block_id": "bkb_container_icon_subtitle",
-			"title": {
-				"type": "plain_text",
-				"text": "Cheddar Update"
-			},
-			"icon": {
-				"type": "image",
-				"image_url": "https://cheddar.navdeep.tech/icon.png",
-				"alt_text": "Cheddar icon"
-			},
-			"child_blocks": [
-				{
-					"type": "section",
-					"block_id": "section-1",
-					"text": {
-						"type": "mrkdwn",
-						"text": `*Proposal approved*\nYour proposal “${title}” was approved and is now live at /wheel/${slug}.`
-					}
-				},
-				{
-					"type": "divider",
-					"block_id": "divider-1"
-				},
-				{
-					"type": "context",
-					"block_id": "context-1",
-					"elements": [
-						{
-							"type": "mrkdwn",
-							"text": `Thnx for Improving Cheddar`
-						}
-					]
-				}
-			]
-		}
-  ];
+  const url = env.appUrl ? `${env.appUrl.replace(/\/$/, "")}/wheel/${slug}` : `/wheel/${slug}`;
+  return noticeBlocks(
+    "Proposal approved",
+    `Your proposal “${title}” was approved and is now live: ${url}`,
+    "Thanks for improving Cheddar",
+  );
 }

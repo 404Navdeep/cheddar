@@ -303,15 +303,22 @@ export async function setCategoryIcon(db: AnyDb, input: { name: string; icon: st
 
 /**
  * On date markets, halt any open wedge whose date_value has passed.
- * Returns how many wedges were halted. Safe to run repeatedly.
+ * Optionally scoped to a single `wheelId`. System jobs may pass `actorId: null`.
+ * Returns how many wedges were halted and the affected wheel ids. Safe to run repeatedly.
  */
 export async function haltPassedDateWedges(
   db: AnyDb,
-  input: { actorId: string; now?: () => Date },
+  input: { actorId: string | null; wheelId?: string; now?: () => Date },
 ) {
   const now = (input.now ?? (() => new Date()))();
   return runTx(db, async (tx) => {
-    await assertCheesemonger(tx, input.actorId);
+    if (input.actorId) await assertCheesemonger(tx, input.actorId);
+
+    const conds = [
+      eq(wedges.status, "open"),
+      sql`${wedges.dateValue} IS NOT NULL AND ${wedges.dateValue} < ${now}`,
+    ];
+    if (input.wheelId) conds.push(eq(wedges.wheelId, input.wheelId));
 
     const stale = await tx
       .select({
@@ -322,7 +329,9 @@ export async function haltPassedDateWedges(
         bookVersion: wedges.bookVersion,
       })
       .from(wedges)
-      .where(and(eq(wedges.status, "open"), sql`${wedges.dateValue} IS NOT NULL AND ${wedges.dateValue} < ${now}`));
+      .where(and(...conds))
+      .orderBy(asc(wedges.id))
+      .for("update");
 
     for (const w of stale) {
       await tx.update(wedges).set({ status: "halted", bookVersion: w.bookVersion + 1 }).where(eq(wedges.id, w.id));
@@ -335,6 +344,6 @@ export async function haltPassedDateWedges(
       });
     }
 
-    return { halted: stale.length };
+    return { halted: stale.length, wheelIds: [...new Set(stale.map((w) => w.wheelId))] };
   });
 }

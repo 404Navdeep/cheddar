@@ -46,10 +46,14 @@ async function lockTradableWheel(tx: Tx, wheelId: string) {
 }
 
 /**
- * Full-set conversions assume the list of outcomes is final. On a wheel that can still gain
- * outcomes, a "Yes on every outcome" set could lose if a new one is added and wins.
+ * Full-set conversions assume the list of outcomes is final and at most/exactly one wins.
+ * On a wheel that can still gain outcomes, or on a date market where multiple wedges can
+ * resolve YES, whole-wheel conversions would lose money or under/over-pay.
  */
-function assertFixedOutcomes(wheel: { allowAdditions: boolean }) {
+function assertWholeWheelSafe(wheel: { allowAdditions: boolean; marketType: string }) {
+  if (wheel.marketType === "date") {
+    throw new ExchangeError("INVALID", "whole-wheel conversions are off on date markets because multiple dates can resolve Yes");
+  }
   if (wheel.allowAdditions) {
     throw new ExchangeError("INVALID", "new outcomes can still be added to this wheel, so whole-wheel conversions are off");
   }
@@ -91,7 +95,7 @@ export async function mergeYesSet(db: AnyDb, input: { userId: string; wheelId: s
   const mouse = await ensureMouse(db);
   return runTx(db, async (tx) => {
     const { wheel, wedges: ws } = await lockTradableWheel(tx, input.wheelId);
-    assertFixedOutcomes(wheel);
+    assertWholeWheelSafe(wheel);
     if (ws.length < 2) throw new ExchangeError("INVALID", "only multi-outcome wheels have full sets");
     await assertCanTrade(tx, input.userId);
     if (input.userId === mouse.id) throw new ExchangeError("INVALID", "The Mouse can't convert with itself");
@@ -129,7 +133,7 @@ export async function convertNo(
   const mouse = await ensureMouse(db);
   return runTx(db, async (tx) => {
     const { wheel, wedges: ws } = await lockTradableWheel(tx, input.wheelId);
-    assertFixedOutcomes(wheel);
+    assertWholeWheelSafe(wheel);
     if (ws.length < 2) throw new ExchangeError("INVALID", "only multi-outcome wheels can convert No shares");
     if (chosen.some((id) => !ws.some((w) => w.id === id))) throw new ExchangeError("INVALID", "those outcomes aren't on this wheel");
     await assertCanTrade(tx, input.userId);

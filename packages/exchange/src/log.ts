@@ -35,7 +35,8 @@ export type AuditAction =
   | "category.add"
   | "category.remove"
   | "category.icon"
-  | "churn.run";
+  | "churn.run"
+  | "slack.announce";
 
 export interface AuditEvent {
   /** Null for system jobs. */

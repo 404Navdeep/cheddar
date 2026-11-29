@@ -71,8 +71,11 @@ export function resolvedLabel(wheel: WheelView): string | null {
   if (wheel.status !== "resolved") return null;
   const binary = wheel.wedges.length === 1;
   if (binary) return wheel.wedges[0]?.status === "resolved_yes" ? "Resolved Yes" : "Resolved No";
-  const winner = wheel.wedges.find((w) => w.status === "resolved_yes");
-  return winner ? `${winner.label} won` : "Resolved No";
+  const winners = wheel.wedges.filter((w) => w.status === "resolved_yes");
+  if (winners.length === 0) return "Resolved No";
+  if (winners.length === wheel.wedges.length) return "All Yes";
+  if (winners.length === 1) return `${winners[0]!.label} won`;
+  return `${winners.length} winners`;
 }
 
 function Footer({ wheel, change }: { wheel: WheelView; change?: number | null }) {
@@ -105,7 +108,7 @@ function Pill({ href, outcome, price, size }: { href: string; outcome: "YES" | "
 function ResolvedBadge({ wheel }: { wheel: WheelView }) {
   const label = resolvedLabel(wheel);
   if (!label) return null;
-  const yes = label === "Resolved Yes" || label.endsWith(" won");
+  const yes = label !== "Resolved No" && wheel.status !== "moldy";
   return (
     <div
       className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-[7px] text-sm font-semibold ${

@@ -15,6 +15,8 @@ import {
   dateProblems,
   datesForSubmit,
   draftFromStored,
+  easternTime,
+  etParts,
   formatWhenEt,
   matchDate,
   phraseFor,
@@ -36,6 +38,22 @@ import {
 import { WheelIcon } from "./Logo";
 
 const MAX_OUTCOMES = 30;
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function toEtLocal(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = etParts(d);
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+function fromEtLocal(value: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value.trim());
+  if (!m) return null;
+  return easternTime(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])).toISOString();
+}
+
 /** What the form edits: a new proposal, a pending one (Cheesemongers), or a live wheel (Cheesemongers). */
 export type ProposeMode =
   | { kind: "propose" }
@@ -125,8 +143,11 @@ export function ProposeForm({
   const [closes, setCloses] = useState<"request" | "date">(initial?.closesAt ? "date" : "request");
   const [preset, setPreset] = useState<Preset>(initial?.closesAt ? "custom" : "1w");
   const [allowAdditions, setAllowAdditions] = useState(initial?.allowAdditions ?? false);
+  const [editDateValues, setEditDateValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(existing.map((w) => [w.id, toEtLocal(w.dateValue)])),
+  );
   const [dateValues, setDateValues] = useState<string[]>(() => {
-    if (isWheel) return existing.map((w) => w.dateValue ?? "");
+    if (isWheel) return [];
     return (initial?.dateValues ?? []).filter(Boolean);
   });
   const [dateRows, setDateRows] = useState<DateDraft[]>(() => {
@@ -144,24 +165,43 @@ export function ProposeForm({
   const multi = kind === "multi";
   const isDateMode = kind === "date";
   const liveLabels = existing.map((w) => (labels[w.id] ?? "").trim());
-  const typedOutcomes = outcomes.map((o) => o.trim()).filter(Boolean);
+  const typedEntries = outcomes
+    .map((o, idx) => ({ label: o.trim(), dateRaw: dateValues[idx] ?? "" }))
+    .filter((x) => x.label.length > 0);
+  const typedOutcomes = typedEntries.map((x) => x.label);
   const newOutcomes = typedOutcomes;
   const allLabels = [...liveLabels, ...newOutcomes];
   const typedDates = isDateMode && !isWheel ? datesForSubmit(dateRows) : [];
   const shown = isDateMode && !isWheel ? typedDates.map((d) => d.label) : allLabels.filter(Boolean);
   const dupes = new Set(allLabels.filter(Boolean).map((o) => o.toLowerCase())).size !== allLabels.filter(Boolean).length;
+  const wheelDateProblem =
+    isDateMode && isWheel
+      ? liveLabels.some((l) => !l)
+        ? "Outcomes can't be blank."
+        : existing.some((w) => !fromEtLocal(editDateValues[w.id] ?? ""))
+          ? "Pick a valid date for every live outcome."
+          : typedEntries.some((x) => !fromEtLocal(x.dateRaw))
+            ? "Pick a valid date for every new outcome."
+            : allLabels.length < 2
+              ? "Add at least two outcomes."
+              : dupes
+                ? "Each outcome must be different."
+                : null
+      : null;
   const outcomeProblem =
     isDateMode && !isWheel
       ? dateProblems(dateRows)
-      : !multi
-        ? null
-        : liveLabels.some((l) => !l)
-          ? "Outcomes can't be blank."
-          : allLabels.length < 2
-            ? "Add at least two outcomes."
-            : dupes
-              ? "Each outcome must be different."
-              : null;
+      : isDateMode && isWheel
+        ? wheelDateProblem
+        : !multi
+          ? null
+          : liveLabels.some((l) => !l)
+            ? "Outcomes can't be blank."
+            : allLabels.length < 2
+              ? "Add at least two outcomes."
+              : dupes
+                ? "Each outcome must be different."
+                : null;
 
   const presetDays = PRESETS.find((x) => x[0] === preset)?.[2];
   const lockedClose = customLock ? new Date(customLock) : null;
@@ -214,13 +254,18 @@ export function ProposeForm({
     "w-full rounded-[10px] border border-line bg-surface-2 px-3 text-sm outline-none transition placeholder:text-faint focus:border-primary focus:bg-bg";
 
   const submit = () => {
+    const newDateIsos = isDateMode && isWheel ? typedEntries.map((e) => fromEtLocal(e.dateRaw) ?? "") : undefined;
+    const editDateIsos =
+      isDateMode && isWheel
+        ? Object.fromEntries(existing.map((w) => [w.id, fromEtLocal(editDateValues[w.id] ?? "") ?? ""]))
+        : undefined;
     const input: ProposalFormInput = {
       title,
       description,
       category,
       resolutionCriteria: criteria,
       outcomes: isDateMode && !isWheel ? typedDates.map((d) => d.label) : multi ? (isWheel ? allLabels : newOutcomes) : [],
-      dateValues: isDateMode && !isWheel ? typedDates.map((d) => d.iso) : isDateMode ? dateValues : null,
+      dateValues: isDateMode && !isWheel ? typedDates.map((d) => d.iso) : null,
       icon,
       closesAt: closeDate && !Number.isNaN(closeDate.getTime()) ? closeDate.toISOString() : null,
       allowAdditions: (multi || (isDateMode && !isWheel)) && allowAdditions,
@@ -231,7 +276,15 @@ export function ProposeForm({
           ? await safely(submitProposalAction(input))
           : mode.kind === "proposal"
             ? await safely(updateProposalAction(mode.id, input))
-            : await safely(updateWheelAction(mode.id, { ...input, labels, newOutcomes: multi ? newOutcomes : [] }));
+            : await safely(
+                updateWheelAction(mode.id, {
+                  ...input,
+                  labels,
+                  newOutcomes: multi || isDateMode ? newOutcomes : [],
+                  editDateValues: editDateIsos,
+                  newDateValues: newDateIsos,
+                }),
+              );
       setResult(r);
       if (!r.ok) return;
       if (mode.kind === "propose") {
@@ -378,16 +431,8 @@ export function ProposeForm({
                     />
                     <input
                       type="datetime-local"
-                      value={w.dateValue ?? ""}
-                      onChange={(e) => {
-                        const idx = existing.findIndex((x) => x.id === w.id);
-                        setDateValues((vals) => {
-                          const next = [...vals];
-                          while (next.length <= idx) next.push("");
-                          next[idx] = e.target.value;
-                          return next;
-                        });
-                      }}
+                      value={editDateValues[w.id] ?? ""}
+                      onChange={(e) => setEditDateValues((m) => ({ ...m, [w.id]: e.target.value }))}
                       className={`${field} h-10 ml-2 w-[170px]`}
                     />
                     <span className="text-xs text-muted ml-2">EST</span>
