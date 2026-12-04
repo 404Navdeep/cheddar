@@ -7,10 +7,11 @@ Cheddar is a play-money prediction market built for the Hack Club community. Thi
 
 ## What we collect
 
-When you sign in with Hack Club Auth we receive:
+When you sign in with Hack Club Auth we request the following scopes:
 
-- your name and email address
-- your Slack ID and verification status
+- `openid` (your Hack Club Auth account ID)
+- `profile` (general profile info — we only store your nickname as your initial display name)
+- `slack_id` (your Hack Club Slack ID)
 
 When you use Cheddar we also store:
 
@@ -28,7 +29,7 @@ When you use Cheddar we also store:
 
 ## What's public
 
-Your display name, profile, trades and leaderboard position may be visible to other users. Your email address is never shown publicly.
+Your display name, profile, trades and leaderboard position may be visible to other users.
 
 ## Who we share it with
 

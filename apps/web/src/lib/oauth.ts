@@ -12,7 +12,7 @@ export const providers = {
   hca: {
     authorize: "https://auth.hackclub.com/oauth/authorize",
     token: "https://auth.hackclub.com/oauth/token",
-    scope: "openid profile email slack_id verification_status",
+    scope: "openid profile slack_id",
     callbackPath: "/api/auth/callback/hackclub",
     clientId: () => requireEnv("hcaClientId"),
     clientSecret: () => requireEnv("hcaClientSecret"),

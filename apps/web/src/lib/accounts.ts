@@ -85,13 +85,11 @@ export async function upsertHcaUser(claims: Record<string, unknown>): Promise<st
   const sub = str(claims.sub);
   if (!sub) throw new OAuthError("Hack Club Auth did not return an account id.");
   const slackId = str(claims.slack_id)?.toUpperCase() ?? null;
-  // The HCA name only seeds a brand-new account. Once someone has a name (they can change it on
+  // The HCA nickname only seeds a brand-new account. Once someone has a name (they can change it on
   // /profile) logging in never overwrites it.
-  const hcaName = str(claims.nickname) ?? str(claims.name);
+  const hcaName = str(claims.nickname);
   const profile = {
-    email: str(claims.email),
     slackId,
-    verificationStatus: str(claims.verification_status),
   };
   const superAdmin = !!slackId && env.superAdminSlackIds.includes(slackId);
   const promote = superAdmin || (!!slackId && env.cheesemongerSlackIds.includes(slackId));
