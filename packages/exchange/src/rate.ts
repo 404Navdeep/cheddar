@@ -2,7 +2,7 @@
  * Simple per-user rate limits, backed by the database (so they work on serverless, with no Redis).
  * Each allowed action leaves a row in rate_events; a limit is "at most N rows in the last W seconds".
  */
-import { and, eq, gt, lt, rateEvents, type AnyDb, type Tx } from "@cheddar/db";
+import { and, eq, gt, lt, rateEvents, users, type AnyDb, type Tx } from "@cheddar/db";
 import { ExchangeError } from "./errors";
 
 export interface RateRule {
@@ -35,8 +35,11 @@ export function humanWait(seconds: number): string {
 /**
  * Count this action against `rule`, or throw a friendly RATE_LIMITED error saying when to retry.
  * Call it just before doing the action (the event is recorded only when allowed).
+ * Super admins are exempt from rate limits.
  */
 export async function takeRate(db: AnyDb | Tx, userId: string, rule: RateRule, now = new Date()): Promise<void> {
+  const [u] = await db.select({ isSuperAdmin: users.isSuperAdmin }).from(users).where(eq(users.id, userId));
+  if (u?.isSuperAdmin) return;
   const since = new Date(now.getTime() - rule.windowSeconds * 1000);
   const recent = await db
     .select({ at: rateEvents.at })

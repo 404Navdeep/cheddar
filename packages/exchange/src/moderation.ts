@@ -1,7 +1,7 @@
 /**
  * Cheesemonger moderation. Every action is checked, applied and logged in one transaction.
  */
-import { and, asc, categories, eq, ne, proposals, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
+import { and, asc, categories, eq, ne, proposals, rateEvents, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
 import { ExchangeError, runTx } from "./errors";
 import { cancelUserOrders } from "./exchange";
 import { logEvent } from "./log";
@@ -151,6 +151,30 @@ export async function setSuperAdmin(db: AnyDb, input: { userId: string; actorId:
       targetId: u.id,
       details: { name: u.name, slackId: u.slackId },
     });
+  });
+}
+
+/** Super admins: clear a user's rate-limit history so they can act again immediately. */
+export async function resetUserRateLimits(
+  db: AnyDb,
+  input: { userId: string; actorId: string },
+): Promise<{ cleared: number }> {
+  return runTx(db, async (tx) => {
+    await assertSuperAdmin(tx, input.actorId);
+    const u = await lockUser(tx, input.userId);
+    if (u.isBot) throw new ExchangeError("INVALID", "bots don't have rate limits");
+    const removed = await tx
+      .delete(rateEvents)
+      .where(eq(rateEvents.userId, u.id))
+      .returning({ id: rateEvents.id });
+    await logEvent(tx, {
+      actorId: input.actorId,
+      action: "user.rate_limit_reset",
+      targetType: "user",
+      targetId: u.id,
+      details: { name: u.name, slackId: u.slackId, cleared: removed.length },
+    });
+    return { cleared: removed.length };
   });
 }
 

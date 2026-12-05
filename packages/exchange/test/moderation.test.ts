@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
-import { asc, auditLog, categories, wheels, createPgliteDb, eq, sql, users, type AnyDb } from "@cheddar/db";
+import { asc, auditLog, categories, wheels, createPgliteDb, eq, rateEvents, sql, users, type AnyDb } from "@cheddar/db";
 import {
   Exchange,
+  RATES,
   addCategory,
   grantLatta,
   haltPassedDateWedges,
   removeCategory,
+  resetUserRateLimits,
   setCategoryIcon,
   ExchangeError,
   addMouseFunder,
@@ -21,6 +23,7 @@ import {
   setSuperAdmin,
   submitProposal,
   suspendUser,
+  takeRate,
   unsuspendUser,
 } from "../src/index";
 import { balances, fund, makeUser, makeWheel } from "./helpers";
@@ -287,5 +290,29 @@ describe("haltPassedDateWedges", () => {
 
     const globalRun = await haltPassedDateWedges(db, { actorId: null });
     expect(globalRun).toEqual({ halted: 1, wheelIds: [w2.wheel.id] });
+  });
+});
+
+describe("resetUserRateLimits", () => {
+  it("only super admins can reset rate limits, clears events, rejects bots, and logs it", async () => {
+    const { monger, monger2, alice } = await world();
+    const bot = await makeUser(db, "bot", { isBot: true, hcaSub: null, botRole: "helper" });
+    for (let i = 0; i < RATES.rename.limit; i++) await takeRate(db, alice.id, RATES.rename);
+    expect(await code(takeRate(db, alice.id, RATES.rename))).toBe("RATE_LIMITED");
+
+    expect(await code(resetUserRateLimits(db, { userId: alice.id, actorId: monger2.id }))).toBe("FORBIDDEN");
+    expect(await code(resetUserRateLimits(db, { userId: bot.id, actorId: monger.id }))).toBe("INVALID");
+
+    const res = await resetUserRateLimits(db, { userId: alice.id, actorId: monger.id });
+    expect(res).toEqual({ cleared: RATES.rename.limit });
+    expect(await db.select().from(rateEvents).where(eq(rateEvents.userId, alice.id))).toHaveLength(0);
+
+    // User can act again immediately.
+    await takeRate(db, alice.id, RATES.rename);
+
+    const log = await db.select().from(auditLog).where(eq(auditLog.action, "user.rate_limit_reset"));
+    expect(log).toHaveLength(1);
+    expect(log[0]!).toMatchObject({ actorId: monger.id, targetType: "user", targetId: alice.id });
+    expect(log[0]!.details).toMatchObject({ name: "alice", cleared: RATES.rename.limit });
   });
 });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
-import { auditLog, createPgliteDb, eq, reports, users, type AnyDb } from "@cheddar/db";
+import { auditLog, createPgliteDb, eq, rateEvents, reports, users, type AnyDb } from "@cheddar/db";
 import { RATES, humanWait, renameUser, resolveReport, slackUserIds, submitReport, takeRate } from "../src/index";
 import { makeUser, makeWheel } from "./helpers";
 
@@ -45,6 +45,24 @@ describe("rate limits", () => {
     expect(humanWait(12)).toBe("12 seconds");
     expect(humanWait(180)).toBe("3 minutes");
     expect(humanWait(7200)).toBe("2 hours");
+  });
+
+  it("exempts super admins from rate limits", async () => {
+    const admin = await makeUser(db, "admin", { isCheesemonger: true, isSuperAdmin: true });
+    const monger = await makeUser(db, "monger", { isCheesemonger: true });
+    const rule = { key: "t", limit: 2, windowSeconds: 60, what: "do the thing" };
+    for (let i = 0; i < 5; i++) await takeRate(db, admin.id, rule);
+    expect(await db.select().from(rateEvents).where(eq(rateEvents.userId, admin.id))).toHaveLength(0);
+
+    // Plain Cheesemongers are still rate-limited.
+    for (let i = 0; i < 2; i++) await takeRate(db, monger.id, rule);
+    await expect(takeRate(db, monger.id, rule)).rejects.toMatchObject({ code: "RATE_LIMITED" });
+
+    // Super admins are also exempt from report rate limits.
+    for (let i = 0; i < RATES.report.limit + 2; i++) {
+      const { wheel } = await makeWheel(db, monger.id, ["A", "B"]);
+      await submitReport(db, { reporterId: admin.id, targetType: "wheel", targetId: wheel.id, reason: `Admin report number ${i}` });
+    }
   });
 });
 

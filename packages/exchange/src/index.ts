@@ -65,6 +65,7 @@ export {
   setCategoryIcon,
   pauseWheel,
   renameUser,
+  resetUserRateLimits,
   setCheesemonger,
   setSuperAdmin,
   suspendUser,

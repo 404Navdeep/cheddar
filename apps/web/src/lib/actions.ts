@@ -37,6 +37,7 @@ import {
   pauseWheel,
   haltWedge,
   removeMouseFunder,
+  resetUserRateLimits,
   resumeWheel,
   resumeWedge,
   setCheesemonger,
@@ -829,6 +830,19 @@ export async function setSuperAdminAction(userId: string, value: boolean): Promi
     });
     revalidatePath("/", "layout");
     return { ok: true, message: value ? "Now a super admin (and a Cheesemonger)." : "No longer a super admin." };
+  });
+}
+
+export async function resetUserRateLimitsAction(userId: string): Promise<ActionResult> {
+  return attempt(async () => {
+    const u = await signedIn();
+    requireUuid(userId, "userId");
+    const { cleared } = await resetUserRateLimits(await getDb(), { userId, actorId: u.id });
+    revalidatePath("/admin");
+    return {
+      ok: true,
+      message: cleared ? `Reset (${cleared} event${cleared === 1 ? "" : "s"} cleared).` : "No active limits to reset.",
+    };
   });
 }
 

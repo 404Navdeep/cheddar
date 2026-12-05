@@ -14,6 +14,7 @@ import {
   removeCategoryAction,
   removeFunderAction,
   renameUserAction,
+  resetUserRateLimitsAction,
   resolveReportAction,
   resumeWheelAction,
   reviewOutcomeAction,
@@ -448,6 +449,15 @@ async function UsersTab({ me, q, filter, page }: { me: SessionUser; q?: string; 
               <div className="flex flex-wrap items-center gap-3">
                 {!u.isBot && u.hcaSub && <GrantForm userId={u.id} name={u.name ?? "them"} />}
                 {!u.isBot && <ReasonAction action={renameUserAction.bind(null, u.id)} label="Rename" placeholder="New name" />}
+                {!u.isBot && !u.isSuperAdmin && (
+                  <ActionButton
+                    action={resetUserRateLimitsAction.bind(null, u.id)}
+                    confirm={`Reset rate limits for ${u.name ?? "them"}?`}
+                    className="rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] font-semibold text-muted hover:bg-hover hover:text-ink"
+                  >
+                    Reset limits
+                  </ActionButton>
+                )}
                 {u.id !== me.id &&
                   (u.suspendedAt ? (
                     <ReasonAction action={unsuspendUserAction.bind(null, u.id)} label="Unsuspend" placeholder="Note (optional)" optional />
@@ -697,6 +707,7 @@ const ACTION_LABELS: Record<string, string> = {
   "user.unsuspend": "unsuspended a user",
   "user.promote": "made a Cheesemonger",
   "user.demote": "removed a Cheesemonger",
+  "user.rate_limit_reset": "reset rate limits",
   "wheel.pause": "paused trading",
   "wheel.resume": "resumed trading",
   "wedge.halt": "halted an outcome",

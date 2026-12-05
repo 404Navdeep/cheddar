@@ -21,6 +21,7 @@ export type AuditAction =
   | "user.promote"
   | "user.demote"
   | "user.rename"
+  | "user.rate_limit_reset"
   | "report.resolve"
   | "referral.pay"
   | "user.super_admin"
