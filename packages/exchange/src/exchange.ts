@@ -13,6 +13,7 @@ import {
   type Tx,
 } from "@cheddar/db";
 import { ExchangeError, isRetryable } from "./errors";
+import { logEvent } from "./log";
 import { KeyedMutex } from "./mutex";
 import {
   Deltas,
@@ -87,14 +88,16 @@ export class Exchange {
     const [row] = await this.db.select({ wedgeId: orders.wedgeId }).from(orders).where(eq(orders.id, orderId));
     if (!row) throw new ExchangeError("NOT_FOUND", "order not found");
     await this.mutate(row.wedgeId, async (tx) => {
-      const version = await this.lockWedge(tx, row.wedgeId);
-      const book = await this.bookFor(tx, row.wedgeId, version.bookVersion);
+      const now = this.now();
+      const w = await this.lockWedge(tx, row.wedgeId);
+      const book = await this.bookFor(tx, row.wedgeId, w.bookVersion, { wedge: w, now });
       const [order] = await tx.select().from(orders).where(eq(orders.id, orderId)).for("update");
       if (!order || order.userId !== userId) throw new ExchangeError("NOT_FOUND", "order not found");
+      if (order.status === "cancelled" && order.cancelReason === "crossed_book_repair") return;
       if (order.status !== "open") throw new ExchangeError("INVALID", `order is already ${order.status}`);
       book.cancel(orderId);
-      await releaseOrder(tx, order, "user_cancelled", this.now());
-      await this.bumpVersion(tx, row.wedgeId, version.bookVersion, undefined);
+      await releaseOrder(tx, order, "user_cancelled", now);
+      await this.bumpVersion(tx, row.wedgeId, w.bookVersion, undefined);
     });
   }
 
@@ -115,6 +118,7 @@ export class Exchange {
     return this.mutate(wedgeId, async (tx) => {
       const now = this.now();
       const w = await this.lockWedge(tx, wedgeId);
+      const book = await this.bookFor(tx, wedgeId, w.bookVersion, { wedge: w, now });
       const tradable =
         w.status === "open" && w.wheelStatus === "open" && !w.pausedAt && !(w.closesAt && w.closesAt <= now);
       const [pos] = await tx
@@ -138,7 +142,6 @@ export class Exchange {
       }
 
       if (open.length) {
-        const book = await this.bookFor(tx, wedgeId, w.bookVersion);
         for (const o of open) {
           book.cancel(o.id);
           await releaseOrder(tx, o, "requote", now);
@@ -193,6 +196,9 @@ export class Exchange {
   private async lockWedge(tx: Tx, wedgeId: string) {
     const [w] = await tx
       .select({
+        id: wedges.id,
+        label: wedges.label,
+        wheelId: wedges.wheelId,
         bookVersion: wedges.bookVersion,
         status: wedges.status,
         wheelStatus: wheels.status,
@@ -208,20 +214,35 @@ export class Exchange {
     return w;
   }
 
-  private async bookFor(tx: Tx, wedgeId: string, version: number): Promise<OrderBook> {
+  private async bookFor(
+    tx: Tx,
+    wedgeId: string,
+    version: number,
+    repair?: { wedge: { id: string; label: string; wheelId: string; bookVersion: number }; now: Date },
+  ): Promise<OrderBook> {
     const cached = this.books.get(wedgeId);
     if (cached && cached.version === version) return cached.book;
-    const open = await tx
+    let open = await tx
       .select()
       .from(orders)
       .where(and(eq(orders.wedgeId, wedgeId), eq(orders.status, "open")))
       .orderBy(asc(orders.seq));
+
+    let effectiveVersion = version;
+    if (repair && (detectCrossedOrders(open).length > 0 || open.some((o) => o.tif === "IOC"))) {
+      console.error(`[exchange] auto-repairing crossed stored book for wedge ${wedgeId}`);
+      const fixed = await uncrossWedgeInTx(tx, repair.wedge, null, repair.now, true);
+      open = fixed.open;
+      effectiveVersion = fixed.bookVersion;
+      repair.wedge.bookVersion = effectiveVersion;
+    }
+
     const book = new OrderBook();
     for (const o of open) {
       const r = book.place({ id: o.id, userId: o.userId, outcome: o.outcome, side: o.side, price: o.price, qty: o.remaining });
       if (r.trades.length || r.cancelled.length) throw new Error(`stored book for wedge ${wedgeId} is crossed`);
     }
-    this.books.set(wedgeId, { book, version });
+    this.books.set(wedgeId, { book, version: effectiveVersion });
     return book;
   }
 
@@ -244,7 +265,7 @@ export class Exchange {
       throw new ExchangeError("MARKET_CLOSED", `trading is paused by the Cheesemongers${w.pauseReason ? ": " + w.pauseReason : ""}`);
     }
     await assertCanTrade(tx, input.userId);
-    const book = await this.bookFor(tx, input.wedgeId, w.bookVersion);
+    const book = await this.bookFor(tx, input.wedgeId, w.bookVersion, { wedge: w, now });
     const acctCache = new Map<string, UserAccounts>();
     const acct = async (userId: string) => {
       let a = acctCache.get(userId);
@@ -499,4 +520,65 @@ export async function releaseOrder(tx: Tx, o: OrderRow, reason: string, now: Dat
     .update(orders)
     .set({ status: "cancelled", cancelReason: reason, closedAt: now, lockedTicks: 0, lockedShares: 0 })
     .where(eq(orders.id, o.id));
+}
+
+/**
+ * Check if any open orders on a wedge cross each other on the normalized YES axis
+ * (max bid >= min ask, where bids are BUY YES / SELL NO and asks are SELL YES / BUY NO).
+ * Returns all orders if any cross, empty array otherwise.
+ */
+export function detectCrossedOrders(os: OrderRow[]): OrderRow[] {
+  let maxBidYes = -Infinity;
+  let minAskYes = Infinity;
+  for (const o of os) {
+    const yesPrice = o.outcome === "YES" ? o.price : 100 - o.price;
+    const isBid = (o.outcome === "YES" && o.side === "BUY") || (o.outcome === "NO" && o.side === "SELL");
+    if (isBid) maxBidYes = Math.max(maxBidYes, yesPrice);
+    else minAskYes = Math.min(minAskYes, yesPrice);
+  }
+  return maxBidYes >= minAskYes ? os : [];
+}
+
+/**
+ * Release crossed open orders (or stale open IOC orders) on a locked wedge, returning all escrow,
+ * bumping `book_version`, and writing a `wedge.uncross` audit log entry.
+ */
+export async function uncrossWedgeInTx(
+  tx: Tx,
+  wedge: { id: string; label: string; wheelId: string; bookVersion: number },
+  actorId: string | null,
+  now: Date,
+  auto = false,
+): Promise<{ cancelledOrders: number; open: OrderRow[]; bookVersion: number }> {
+  const open = await tx
+    .select()
+    .from(orders)
+    .where(and(eq(orders.wedgeId, wedge.id), eq(orders.status, "open")))
+    .orderBy(asc(orders.seq))
+    .for("update");
+
+  const crossed = detectCrossedOrders(open);
+  const toRelease = crossed.length ? crossed : open.filter((o) => o.tif === "IOC");
+  if (!toRelease.length) {
+    return { cancelledOrders: 0, open, bookVersion: wedge.bookVersion };
+  }
+
+  for (const o of toRelease) {
+    await releaseOrder(tx, o, "crossed_book_repair", now);
+  }
+  const nextVersion = wedge.bookVersion + 1;
+  await tx.update(wedges).set({ bookVersion: nextVersion }).where(eq(wedges.id, wedge.id));
+  await logEvent(tx, {
+    actorId,
+    action: "wedge.uncross",
+    targetType: "wedge",
+    targetId: wedge.id,
+    details: { label: wedge.label, wheelId: wedge.wheelId, cancelledOrders: toRelease.length, ...(auto ? { auto: true } : {}) },
+  });
+  const releasedIds = new Set(toRelease.map((o) => o.id));
+  return {
+    cancelledOrders: toRelease.length,
+    open: open.filter((o) => !releasedIds.has(o.id)),
+    bookVersion: nextVersion,
+  };
 }

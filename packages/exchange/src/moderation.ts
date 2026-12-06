@@ -1,13 +1,12 @@
 /**
  * Cheesemonger moderation. Every action is checked, applied and logged in one transaction.
  */
-import { and, asc, categories, eq, inArray, ne, orders, proposals, rateEvents, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
+import { and, asc, categories, eq, inArray, ne, proposals, rateEvents, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
 import { ExchangeError, runTx } from "./errors";
-import { cancelUserOrders, releaseOrder } from "./exchange";
+import { cancelUserOrders, uncrossWedgeInTx } from "./exchange";
 import { logEvent } from "./log";
 import { cleanIcon } from "./proposals";
 import { requireText } from "./review";
-import { detectCrossedOrders } from "./undo";
 
 async function assertCheesemonger(tx: Tx, actorId: string) {
   const [u] = await tx.select({ ok: users.isCheesemonger }).from(users).where(eq(users.id, actorId));
@@ -422,30 +421,10 @@ export async function repairCrossedBooks(
     const wheelIds = new Set<string>();
 
     for (const w of lockedWedges) {
-      const open = await tx
-        .select()
-        .from(orders)
-        .where(and(eq(orders.wedgeId, w.id), eq(orders.status, "open")))
-        .orderBy(asc(orders.seq))
-        .for("update");
-
-      const crossed = detectCrossedOrders(open);
-      const toRelease = crossed.length ? crossed : open.filter((o) => o.tif === "IOC");
-      if (!toRelease.length) continue;
-
-      for (const o of toRelease) {
-        await releaseOrder(tx, o, "crossed_book_repair", now);
-      }
-      await tx.update(wedges).set({ bookVersion: w.bookVersion + 1 }).where(eq(wedges.id, w.id));
-      await logEvent(tx, {
-        actorId: input.actorId,
-        action: "wedge.uncross",
-        targetType: "wedge",
-        targetId: w.id,
-        details: { label: w.label, wheelId: w.wheelId, cancelledOrders: toRelease.length },
-      });
+      const fixed = await uncrossWedgeInTx(tx, w, input.actorId, now);
+      if (!fixed.cancelledOrders) continue;
       repairedWedges++;
-      cancelledOrders += toRelease.length;
+      cancelledOrders += fixed.cancelledOrders;
       wheelIds.add(w.wheelId);
     }
 

@@ -10,7 +10,7 @@
 import { and, eq, inArray, orders, positions, sql, tradeLegs, trades, users, wedges, wheels, type AnyDb } from "@cheddar/db";
 import { ExchangeError, runTx } from "./errors";
 import { adjustPosition, collateralAccount, Deltas, lockedBalance, postEntry, userAccounts, type UserAccounts } from "./ledger";
-import { releaseOrder } from "./exchange";
+import { detectCrossedOrders, releaseOrder } from "./exchange";
 import { logEvent } from "./log";
 
 export interface UndoTradeResult {
@@ -246,21 +246,4 @@ export async function undoTrade(
 
     return { tradeId: trade.id, wedgeId, wheelId: wedge.wheelId, users: involvedUsers };
   });
-}
-
-/**
- * Check if any open orders on a wedge cross each other on the normalized YES axis
- * (max bid >= min ask, where bids are BUY YES / SELL NO and asks are SELL YES / BUY NO).
- * Returns all orders if any cross, empty array otherwise.
- */
-export function detectCrossedOrders(os: typeof orders.$inferSelect[]): typeof orders.$inferSelect[] {
-  let maxBidYes = -Infinity;
-  let minAskYes = Infinity;
-  for (const o of os) {
-    const yesPrice = o.outcome === "YES" ? o.price : 100 - o.price;
-    const isBid = (o.outcome === "YES" && o.side === "BUY") || (o.outcome === "NO" && o.side === "SELL");
-    if (isBid) maxBidYes = Math.max(maxBidYes, yesPrice);
-    else minAskYes = Math.min(minAskYes, yesPrice);
-  }
-  return maxBidYes >= minAskYes ? os : [];
 }

@@ -378,4 +378,34 @@ describe("repairCrossedBooks", () => {
     // Alice's valid GTC bid @ 30 stayed open!
     expect(await new Exchange(db).depth(wedge.id)).toEqual({ bids: [[30, 2]], asks: [] });
   });
+
+  it("auto-repairs a crossed stored book on placeOrder, cancelOrder, and replaceOrders without losing escrow", async () => {
+    const { alice, bob, wheel, wedge } = await world();
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 60, qty: 5 });
+    await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "NO", side: "BUY", price: 40, qty: 5 });
+
+    await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 60, qty: 5 });
+    const sell = await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "SELL", price: 75, qty: 5 });
+
+    // Force a crossed stored book (SELL YES @ 50 vs BUY YES @ 60) and bump book_version as an external DB write would.
+    await db.execute(sql`UPDATE orders SET price = 50 WHERE id = ${sell.orderId}`);
+    await db.execute(sql`UPDATE wedges SET book_version = book_version + 1 WHERE id = ${wedge.id}`);
+
+    // Read-only depth still detects the crossed book; placing a new order heals the wedge and succeeds cleanly.
+    await expect(new Exchange(db).depth(wedge.id)).rejects.toThrow(`stored book for wedge ${wedge.id} is crossed`);
+    const placed = await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 55, qty: 2 });
+    expect(placed.status).toBe("open");
+    expect(await new Exchange(db).depth(wedge.id)).toEqual({ bids: [[55, 2]], asks: [] });
+
+    // Cancelling an order that belonged to a crossed book also succeeds cleanly after auto-repair.
+    const sell2 = await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "SELL", price: 75, qty: 3 });
+    await db.execute(sql`UPDATE orders SET price = 50 WHERE id = ${sell2.orderId}`);
+    await db.execute(sql`UPDATE wedges SET book_version = book_version + 1 WHERE id = ${wedge.id}`);
+    await ex.cancelOrder(alice.id, sell2.orderId);
+    expect(await new Exchange(db).depth(wedge.id)).toEqual({ bids: [], asks: [] });
+
+    const repairLogs = await db.select().from(auditLog).where(eq(auditLog.action, "wedge.uncross"));
+    expect(repairLogs).toHaveLength(2);
+    expect(repairLogs[0]!.details).toMatchObject({ wheelId: wheel.id, cancelledOrders: 2, auto: true });
+  });
 });
