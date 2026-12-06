@@ -131,6 +131,7 @@ export function TradePanel({
     if (budget > 0 && cap != null && budget - q.cost >= (levels.at(-1)?.[0] ?? 100)) {
       notes.push(`Only ${formatLatta(q.cost)} can fill at ${cap}¢ or better. The rest stays in your cash.`);
     }
+    if (!allLevels.length) notes.push("Nobody is selling this right now. Switch to Limit to place an offer.");
     if (avg != null && best != null && avg - best >= 3) notes.push(`Price impact: you'd pay ${(avg - best).toFixed(1)}¢ more than the best price.`);
   } else if (mode === "market") {
     const want = Math.min(shareCount, free);
@@ -143,6 +144,7 @@ export function TradePanel({
         sub: `${formatShares(q.shares)} shares · avg. ${(q.proceeds / q.shares).toFixed(1)}¢`,
       };
     }
+    if (!allLevels.length) notes.push("Nobody is buying this right now. Switch to Limit to place an ask.");
     if (want > q.shares && cap != null) notes.push(`Only ${formatShares(q.shares)} shares can sell at ${cap}¢ or better.`);
   } else {
     const total = limitPrice * shareCount;

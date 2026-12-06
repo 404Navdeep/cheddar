@@ -2,7 +2,7 @@ import "server-only";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { and, createNodePgDb, createPgliteDb, eq, inArray, users, type AnyDb } from "@cheddar/db";
-import { Exchange, HackatimeHttpClient, repairCrossedBooks } from "@cheddar/exchange";
+import { Exchange, HackatimeHttpClient, repairCrossedBooks, requoteWheel } from "@cheddar/exchange";
 import { env } from "./env";
 
 /** Repo root: the web app runs from apps/web. Override with CHEDDAR_ROOT when deployed elsewhere. */
@@ -42,7 +42,13 @@ async function open(): Promise<AnyDb> {
       .set({ isSuperAdmin: true, isCheesemonger: true })
       .where(and(inArray(users.slackId, env.superAdminSlackIds), eq(users.isSuperAdmin, false)));
   }
-  await repairCrossedBooks(db, { actorId: null });
+  const repaired = await repairCrossedBooks(db, { actorId: null });
+  if (repaired.wheelIds.length) {
+    const ex = (g.cheddarExchange ??= new Exchange(db));
+    for (const wheelId of repaired.wheelIds) {
+      await requoteWheel(db, ex, wheelId).catch((e) => console.error(`[db] requote after repair of ${wheelId} failed`, e));
+    }
+  }
   return db;
 }
 

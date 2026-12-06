@@ -181,7 +181,9 @@ export default async function WheelPage({
                 }
               : !tradable
                 ? { reason: "This wheel is closed.", cta: "Closed" }
-                : null;
+                : selected.status === "halted"
+                  ? { reason: "Trading on this outcome is halted.", cta: "Outcome halted", icon: <PauseIcon size={16} /> }
+                  : null;
 
   const now = Date.now();
   const series: Series[] = (binary || pair ? sorted : sorted.slice(0, 4)).map((w) => ({
