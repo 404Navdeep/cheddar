@@ -253,7 +253,7 @@ export async function undoTrade(
  * (max bid >= min ask, where bids are BUY YES / SELL NO and asks are SELL YES / BUY NO).
  * Returns all orders if any cross, empty array otherwise.
  */
-function detectCrossedOrders(os: typeof orders.$inferSelect[]): typeof orders.$inferSelect[] {
+export function detectCrossedOrders(os: typeof orders.$inferSelect[]): typeof orders.$inferSelect[] {
   let maxBidYes = -Infinity;
   let minAskYes = Infinity;
   for (const o of os) {

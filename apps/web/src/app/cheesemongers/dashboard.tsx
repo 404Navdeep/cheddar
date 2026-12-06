@@ -14,6 +14,7 @@ import {
   removeCategoryAction,
   removeFunderAction,
   renameUserAction,
+  repairCrossedBooksAction,
   resetUserRateLimitsAction,
   resolveReportAction,
   resumeWheelAction,
@@ -712,6 +713,7 @@ const ACTION_LABELS: Record<string, string> = {
   "wheel.resume": "resumed trading",
   "wedge.halt": "halted an outcome",
   "wedge.resume": "reopened an outcome",
+  "wedge.uncross": "repaired a crossed book",
   "trade.reverse": "reversed a trade",
   "churn.run": "ran Churn",
 };
@@ -786,6 +788,7 @@ async function LogsTab({ action, page }: { action?: string; page: number }) {
 async function HealthTab() {
   const [problems, mouse] = await Promise.all([getDb().then((db) => audit(db)), mouseStatus()]);
   const minutes = Number(process.env.CHURN_INTERVAL_MINUTES ?? "15");
+  const hasCrossedBook = problems.some((p) => p.startsWith("crossed order book") || p.startsWith("open IOC order"));
   return (
     <div className="space-y-4">
       <section className={`rounded-xl border p-4 text-sm ${problems.length ? "border-no bg-no-soft" : "border-line bg-surface"}`}>
@@ -800,6 +803,17 @@ async function HealthTab() {
                 <li key={p}>{p}</li>
               ))}
             </ul>
+            {hasCrossedBook && (
+              <div className="mt-3">
+                <ActionButton
+                  action={repairCrossedBooksAction}
+                  confirm="Cancel open orders on crossed order books and return all escrowed Latta/shares to traders?"
+                  className="rounded-md bg-ink px-3 py-1.5 text-xs font-semibold text-bg hover:opacity-90"
+                >
+                  Repair crossed order books
+                </ActionButton>
+              </div>
+            )}
           </>
         ) : (
           <span className="inline-flex items-center gap-1.5">

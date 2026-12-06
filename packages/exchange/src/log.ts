@@ -31,6 +31,7 @@ export type AuditAction =
   | "wheel.liquidity"
   | "wedge.halt"
   | "wedge.resume"
+  | "wedge.uncross"
   | "trade.reverse"
   | "grant.lc"
   | "category.add"

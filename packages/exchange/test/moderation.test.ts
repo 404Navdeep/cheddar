@@ -18,6 +18,7 @@ import {
   pauseWheel,
   proposeSettlement,
   rejectProposal,
+  repairCrossedBooks,
   resumeWheel,
   setCheesemonger,
   setSuperAdmin,
@@ -314,5 +315,67 @@ describe("resetUserRateLimits", () => {
     expect(log).toHaveLength(1);
     expect(log[0]!).toMatchObject({ actorId: monger.id, targetType: "user", targetId: alice.id });
     expect(log[0]!.details).toMatchObject({ name: "alice", cleared: RATES.rename.limit });
+  });
+});
+
+describe("repairCrossedBooks", () => {
+  it("detects crossed books in audit(db), repairs them cleanly, and unblocks trading", async () => {
+    const { monger, monger2, alice, bob, wheel, wedge } = await world();
+    // Alice buys YES @ 50 (GTC) and Bob sells YES @ 50 via NO BUY @ 50 so Bob holds YES/NO or gets YES via transfer:
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 60, qty: 5 });
+    await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "NO", side: "BUY", price: 40, qty: 5 });
+    // Now Bob holds 5 NO; let Alice sell 5 YES? Wait: Bob buys YES from Alice? No, Bob holds NO:
+    // Alice rests SELL NO @ 30? Wait: Alice has 5 YES, Bob has 5 NO.
+    // Alice places BUY YES @ 60 (bids YES 60).
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 60, qty: 5 });
+    // Bob rests SELL NO @ 20? SELL NO @ 20 is YES BID 80 -> wouldn't rest against nothing unless there are no asks.
+    // Place SELL YES @ 75 by Alice (valid ask > bid 60):
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "SELL", price: 75, qty: 5 });
+    // Now move Alice's SELL YES order price from 75 -> 55 (crosses Bob's NO/Alice's BUY YES @ 60, and self-crosses too)
+    // AND add Bob's SELL NO @ 50 (YES bid @ 50 -> actually let Bob rest BUY YES @ 60 and Alice SELL YES @ 55):
+    await ex.cancelOrder(alice.id, (await db.execute(sql`SELECT id FROM orders WHERE wedge_id = ${wedge.id} AND user_id = ${alice.id} AND side = 'BUY' AND status = 'open'`) as unknown as { rows: { id: string }[] }).rows[0]!.id);
+    await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 60, qty: 5 });
+    // Change Alice's SELL YES @ 75 to price = 50 -> SELL orders only lock shares, so all ledger/lock invariants stay intact!
+    await db.execute(sql`
+      UPDATE orders SET price = 50 WHERE wedge_id = ${wedge.id} AND user_id = ${alice.id} AND side = 'SELL' AND status = 'open'
+    `);
+    await db.execute(sql`UPDATE wedges SET book_version = book_version + 1 WHERE id = ${wedge.id}`);
+
+    await expect(new Exchange(db).depth(wedge.id)).rejects.toThrow(`stored book for wedge ${wedge.id} is crossed`);
+    const problems = await audit(db);
+    expect(problems.some((p) => p.startsWith("crossed order book on wedge"))).toBe(true);
+
+    // Non-Cheesemonger cannot repair.
+    expect(await code(repairCrossedBooks(db, { actorId: bob.id, wedgeId: wedge.id }))).toBe("FORBIDDEN");
+
+    const repaired = await repairCrossedBooks(db, { actorId: monger2.id, wedgeId: wedge.id });
+    expect(repaired).toEqual({ repairedWedges: 1, cancelledOrders: 2, wheelIds: [wheel.id] });
+
+    // Trading and depth work again on a fresh Exchange and the existing cached one.
+    const fresh = new Exchange(db);
+    expect(await fresh.depth(wedge.id)).toEqual({ bids: [], asks: [] });
+    expect(await ex.depth(wedge.id)).toEqual({ bids: [], asks: [] });
+    await fresh.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 55, qty: 2 });
+    expect(await fresh.depth(wedge.id)).toEqual({ bids: [[55, 2]], asks: [] });
+
+    const repairLogs = await db.select().from(auditLog).where(eq(auditLog.action, "wedge.uncross"));
+    expect(repairLogs).toHaveLength(1);
+    expect(repairLogs[0]!.details).toMatchObject({ wheelId: wheel.id, cancelledOrders: 2 });
+  });
+
+  it("detects and cleans stale open IOC orders without disturbing healthy GTC orders", async () => {
+    const { monger, alice, bob, wheel, wedge } = await world();
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 30, qty: 2 });
+    const rest = await ex.placeOrder({ userId: bob.id, wedgeId: wedge.id, outcome: "NO", side: "BUY", price: 40, qty: 2 });
+    await db.execute(sql`UPDATE orders SET tif = 'IOC' WHERE id = ${rest.orderId}`);
+
+    const probs = await audit(db);
+    expect(probs.some((p) => p.startsWith("open IOC order"))).toBe(true);
+
+    const res = await repairCrossedBooks(db, { actorId: monger.id });
+    expect(res).toEqual({ repairedWedges: 1, cancelledOrders: 1, wheelIds: [wheel.id] });
+
+    // Alice's valid GTC bid @ 30 stayed open!
+    expect(await new Exchange(db).depth(wedge.id)).toEqual({ bids: [[30, 2]], asks: [] });
   });
 });

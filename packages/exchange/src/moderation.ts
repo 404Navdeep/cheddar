@@ -1,12 +1,13 @@
 /**
  * Cheesemonger moderation. Every action is checked, applied and logged in one transaction.
  */
-import { and, asc, categories, eq, ne, proposals, rateEvents, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
+import { and, asc, categories, eq, inArray, ne, orders, proposals, rateEvents, sql, users, wedges, wheels, type AnyDb, type Tx } from "@cheddar/db";
 import { ExchangeError, runTx } from "./errors";
-import { cancelUserOrders } from "./exchange";
+import { cancelUserOrders, releaseOrder } from "./exchange";
 import { logEvent } from "./log";
 import { cleanIcon } from "./proposals";
 import { requireText } from "./review";
+import { detectCrossedOrders } from "./undo";
 
 async function assertCheesemonger(tx: Tx, actorId: string) {
   const [u] = await tx.select({ ok: users.isCheesemonger }).from(users).where(eq(users.id, actorId));
@@ -369,5 +370,85 @@ export async function haltPassedDateWedges(
     }
 
     return { halted: stale.length, wheelIds: [...new Set(stale.map((w) => w.wheelId))] };
+  });
+}
+
+/**
+ * Repair any wedge whose stored open orders cross on the YES axis (or contain stale open IOC orders)
+ * by cancelling the conflicting open orders, returning all escrowed cash/shares, and bumping book_version.
+ * Optionally scoped to a single `wedgeId`. System jobs may pass `actorId: null`.
+ */
+export async function repairCrossedBooks(
+  db: AnyDb,
+  input: { actorId: string | null; wedgeId?: string },
+  opts: { now?: () => Date } = {},
+): Promise<{ repairedWedges: number; cancelledOrders: number; wheelIds: string[] }> {
+  const now = (opts.now ?? (() => new Date()))();
+  return runTx(db, async (tx) => {
+    if (input.actorId) await assertCheesemonger(tx, input.actorId);
+
+    let targetWedgeIds: string[];
+    if (input.wedgeId) {
+      const [exists] = await tx.select({ id: wedges.id }).from(wedges).where(eq(wedges.id, input.wedgeId));
+      if (!exists) throw new ExchangeError("NOT_FOUND", "outcome not found");
+      targetWedgeIds = [exists.id];
+    } else {
+      const dirty = (await tx.execute(sql`
+        SELECT wedge_id
+        FROM orders
+        WHERE status = 'open'
+        GROUP BY wedge_id
+        HAVING BOOL_OR(tif = 'IOC')
+            OR MAX(CASE WHEN (outcome = 'YES' AND side = 'BUY') OR (outcome = 'NO' AND side = 'SELL')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)
+            >= MIN(CASE WHEN (outcome = 'YES' AND side = 'SELL') OR (outcome = 'NO' AND side = 'BUY')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)
+        ORDER BY wedge_id
+      `)) as unknown as { rows: { wedge_id: string }[] };
+      targetWedgeIds = dirty.rows.map((r) => r.wedge_id);
+    }
+
+    if (!targetWedgeIds.length) return { repairedWedges: 0, cancelledOrders: 0, wheelIds: [] };
+
+    const lockedWedges = await tx
+      .select()
+      .from(wedges)
+      .where(inArray(wedges.id, targetWedgeIds))
+      .orderBy(asc(wedges.id))
+      .for("update");
+
+    let repairedWedges = 0;
+    let cancelledOrders = 0;
+    const wheelIds = new Set<string>();
+
+    for (const w of lockedWedges) {
+      const open = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.wedgeId, w.id), eq(orders.status, "open")))
+        .orderBy(asc(orders.seq))
+        .for("update");
+
+      const crossed = detectCrossedOrders(open);
+      const toRelease = crossed.length ? crossed : open.filter((o) => o.tif === "IOC");
+      if (!toRelease.length) continue;
+
+      for (const o of toRelease) {
+        await releaseOrder(tx, o, "crossed_book_repair", now);
+      }
+      await tx.update(wedges).set({ bookVersion: w.bookVersion + 1 }).where(eq(wedges.id, w.id));
+      await logEvent(tx, {
+        actorId: input.actorId,
+        action: "wedge.uncross",
+        targetType: "wedge",
+        targetId: w.id,
+        details: { label: w.label, wheelId: w.wheelId, cancelledOrders: toRelease.length },
+      });
+      repairedWedges++;
+      cancelledOrders += toRelease.length;
+      wheelIds.add(w.wheelId);
+    }
+
+    return { repairedWedges, cancelledOrders, wheelIds: [...wheelIds] };
   });
 }

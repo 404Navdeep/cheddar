@@ -166,5 +166,26 @@ export async function audit(db: AnyDb): Promise<string[]> {
           s.outcome = 'all_yes' AND COUNT(*) FILTER (WHERE w.status = 'resolved_yes') <> COUNT(*)
         )`,
   );
+  // IOC orders never rest on the book.
+  await check(
+    "open IOC order",
+    sql`SELECT id, wedge_id FROM orders WHERE status = 'open' AND tif = 'IOC'`,
+  );
+  // No wedge's open orders may cross on the YES price axis (max bid >= min ask).
+  await check(
+    "crossed order book on wedge",
+    sql`SELECT wedge_id,
+               MAX(CASE WHEN (outcome = 'YES' AND side = 'BUY') OR (outcome = 'NO' AND side = 'SELL')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)::int AS max_bid_yes,
+               MIN(CASE WHEN (outcome = 'YES' AND side = 'SELL') OR (outcome = 'NO' AND side = 'BUY')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)::int AS min_ask_yes
+        FROM orders
+        WHERE status = 'open'
+        GROUP BY wedge_id
+        HAVING MAX(CASE WHEN (outcome = 'YES' AND side = 'BUY') OR (outcome = 'NO' AND side = 'SELL')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)
+            >= MIN(CASE WHEN (outcome = 'YES' AND side = 'SELL') OR (outcome = 'NO' AND side = 'BUY')
+                        THEN CASE WHEN outcome = 'YES' THEN price ELSE 100 - price END END)`,
+  );
   return problems;
 }

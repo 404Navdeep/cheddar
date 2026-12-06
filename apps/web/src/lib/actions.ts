@@ -37,6 +37,7 @@ import {
   pauseWheel,
   haltWedge,
   removeMouseFunder,
+  repairCrossedBooks,
   resetUserRateLimits,
   resumeWheel,
   resumeWedge,
@@ -918,6 +919,27 @@ export async function undoTradeAction(tradeId: number): Promise<ActionResult> {
     }
     revalidatePath("/", "layout");
     return { ok: true, message: "Trade reversed. Positions and cash are back to what they were." };
+  });
+}
+
+/** Cheesemonger: cancel open orders on any wedge whose stored book is crossed (or has open IOC orders). */
+export async function repairCrossedBooksAction(): Promise<ActionResult> {
+  return attempt(async () => {
+    const u = await signedIn();
+    const db = await getDb();
+    const r = await repairCrossedBooks(db, { actorId: u.id });
+    if (r.wheelIds.length) {
+      after(async () => {
+        for (const wheelId of r.wheelIds) await requote(wheelId);
+      });
+    }
+    revalidatePath("/", "layout");
+    return {
+      ok: true,
+      message: r.repairedWedges
+        ? `Repaired ${r.repairedWedges} crossed book${r.repairedWedges === 1 ? "" : "s"}, cancelled ${r.cancelledOrders} open order${r.cancelledOrders === 1 ? "" : "s"}.`
+        : "No crossed order books found.",
+    };
   });
 }
 
