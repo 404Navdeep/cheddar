@@ -48,18 +48,15 @@ type SlackResponse<T> = (SlackOk<T> & T) | SlackErr<T>;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** POST a Slack Web API method, retrying on 429 using Slack's Retry-After. */
-async function slackPost<T>(
-  method: string,
-  token: string,
-  body: Record<string, unknown>,
+/** Call a Slack Web API method, retrying on 429 using Slack's Retry-After. */
+async function slackRequest<T>(
+  url: string,
+  init: RequestInit,
   attempts = 4,
 ): Promise<SlackResponse<T>> {
   for (let attempt = 1; ; attempt++) {
-    const res = await fetch(`${SLACK_API}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
+    const res = await fetch(url, {
+      ...init,
       signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 429 && attempt < attempts) {
@@ -68,29 +65,39 @@ async function slackPost<T>(
       await sleep(Math.min(Number.isFinite(retryAfter) ? retryAfter : 1, 10) * 1000);
       continue;
     }
-    return (await res.json()) as SlackResponse<T>;
+    const json = (await res.json().catch(() => ({}))) as Partial<SlackResponse<T>> & {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!json.ok) {
+      return {
+        ...json,
+        ok: false,
+        error: json.error ?? (res.ok ? "unknown_error" : `http_${res.status}`),
+      } as SlackErr<T>;
+    }
+    return json as SlackOk<T> & T;
   }
 }
 
-/** GET a Slack Web API method, retrying on 429 using Slack's Retry-After. */
-async function slackGet<T>(
-  method: string,
-  token: string,
-  params: URLSearchParams,
-  attempts = 4,
-): Promise<SlackResponse<T>> {
-  for (let attempt = 1; ; attempt++) {
-    const res = await fetch(`${SLACK_API}/${method}?${params}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (res.status === 429 && attempt < attempts) {
-      const retryAfter = Number(res.headers.get("retry-after") ?? "1");
-      await sleep(Math.min(Number.isFinite(retryAfter) ? retryAfter : 1, 10) * 1000);
-      continue;
-    }
-    return (await res.json()) as SlackResponse<T>;
-  }
+function slackPost<T>(method: string, token: string, body: Record<string, unknown>, attempts = 4) {
+  return slackRequest<T>(
+    `${SLACK_API}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    },
+    attempts,
+  );
+}
+
+function slackGet<T>(method: string, token: string, params: URLSearchParams, attempts = 4) {
+  return slackRequest<T>(
+    `${SLACK_API}/${method}?${params}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    attempts,
+  );
 }
 
 /** Every member of the channel, following pagination. */
