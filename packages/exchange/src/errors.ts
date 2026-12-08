@@ -7,6 +7,7 @@ export type ExchangeErrorCode =
   | "NOT_FOUND"
   | "FORBIDDEN"
   | "RATE_LIMITED"
+  | "PRICE_MOVED"
   | "INVALID";
 
 /** Expected, user-facing failures. Anything else is a bug or an infrastructure error. */

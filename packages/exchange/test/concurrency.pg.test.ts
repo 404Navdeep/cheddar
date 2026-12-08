@@ -10,7 +10,7 @@ import { join } from "node:path";
 import EmbeddedPostgres from "embedded-postgres";
 import type pg from "pg";
 import { createNodePgDb, sql, type AnyDb } from "@cheddar/db";
-import { Exchange, ExchangeError, addMouseFunder, approveSettlement, audit, proposeSettlement, suspendUser, syncUser } from "../src/index";
+import { Exchange, ExchangeError, addMouseFunder, approveSettlement, audit, proposeSettlement, suspendUser, syncUser, takeRate } from "../src/index";
 import { balances, fund, makeUser, makeWheel, rng } from "./helpers";
 
 let server: EmbeddedPostgres;
@@ -187,6 +187,13 @@ describe("concurrency on real Postgres", () => {
     expect(byKind.user_locked).toBe(0);
     expect(await order().then(() => "OK", (e: ExchangeError) => e.code)).toBe("MARKET_CLOSED");
   }, 300_000);
+
+  it("parallel requests can't slip past a rate limit", async () => {
+    const alice = await makeUser(db, "rate-racer");
+    const rule = { key: "race", limit: 5, windowSeconds: 60, what: "race" };
+    const results = await Promise.allSettled(Array.from({ length: 20 }, () => takeRate(db, alice.id, rule)));
+    expect(results.filter((r) => r.status === "fulfilled").length).toBe(5);
+  });
 
   it("concurrent Churn syncs of one user credit the hours exactly once", async () => {
     const u = await makeUser(db, "racer", { hackatimeUserId: "9001" });

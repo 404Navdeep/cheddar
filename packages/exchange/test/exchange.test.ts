@@ -106,6 +106,25 @@ describe("Exchange", () => {
     expect(await db.select().from(orders)).toHaveLength(0);
   });
 
+  it("rejects a buy whose fills would cost more than maxCost, leaving the book untouched", async () => {
+    const { alice, carol, wedge } = await setup();
+    // Asks on the YES axis: 10 at 60, 10 at 70.
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "NO", side: "BUY", price: 40, qty: 10 });
+    await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "NO", side: "BUY", price: 30, qty: 10 });
+    const before = await balances(db, carol.id);
+
+    // 10 * 60 + 5 * 70 = 950, over the 900 budget.
+    const buy = { userId: carol.id, wedgeId: wedge.id, outcome: "YES" as const, side: "BUY" as const, price: 70, qty: 15, tif: "IOC" as const };
+    expect(await code(ex.placeOrder({ ...buy, maxCost: 900 }))).toBe("PRICE_MOVED");
+    expect(await balances(db, carol.id)).toEqual(before);
+    expect((await ex.depth(wedge.id)).asks.reduce((s, [, q]) => s + q, 0)).toBe(20);
+
+    const r = await ex.placeOrder({ ...buy, maxCost: 950 });
+    expect(r.filled).toBe(15);
+    expect((await balances(db, carol.id)).available).toBe(before.available - 950);
+    expect(await code(ex.placeOrder({ ...buy, side: "SELL", maxCost: 1 }))).toBe("INVALID");
+  });
+
   it("cannot sell shares that are already reserved by another sell", async () => {
     const { alice, bob, wedge } = await setup();
     await ex.placeOrder({ userId: alice.id, wedgeId: wedge.id, outcome: "YES", side: "BUY", price: 50, qty: 5 });

@@ -38,7 +38,13 @@ export function humanWait(seconds: number): string {
  * Super admins are exempt from rate limits.
  */
 export async function takeRate(db: AnyDb | Tx, userId: string, rule: RateRule, now = new Date()): Promise<void> {
-  const [u] = await db.select({ isSuperAdmin: users.isSuperAdmin }).from(users).where(eq(users.id, userId));
+  // One transaction holding the user's row lock, so parallel requests count one at a time
+  // instead of all passing the check before any of them inserts.
+  await (db as AnyDb).transaction((tx) => takeRateInTx(tx, userId, rule, now));
+}
+
+async function takeRateInTx(db: Tx, userId: string, rule: RateRule, now: Date): Promise<void> {
+  const [u] = await db.select({ isSuperAdmin: users.isSuperAdmin }).from(users).where(eq(users.id, userId)).for("update");
   if (u?.isSuperAdmin) return;
   const since = new Date(now.getTime() - rule.windowSeconds * 1000);
   const recent = await db

@@ -35,6 +35,11 @@ export interface PlaceOrderInput {
   price: number;
   qty: number;
   tif?: TimeInForce;
+  /**
+   * BUY only: the most Latta (ticks) this order may spend in total. If the fills would cost more
+   * (the book moved since the client quoted it), the whole order is rejected and nothing changes.
+   */
+  maxCost?: number;
 }
 
 export interface PlaceOrderResult {
@@ -392,6 +397,17 @@ export class Exchange {
       await tx.insert(tradeLegs).values(t.legs.map((l) => ({ tradeId: trade!.id, ...l })));
     }
 
+    if (input.maxCost !== undefined) {
+      const spent = -result.trades.reduce(
+        (s, tr) => s + tr.legs.filter((l) => l.orderId === taker!.id).reduce((x, l) => x + l.cash, 0),
+        0,
+      );
+      if (spent > input.maxCost) {
+        // Throwing rolls back the transaction, and mutate() drops the in-memory book with it.
+        throw new ExchangeError("PRICE_MOVED", "the price moved before your order arrived, so nothing was filled");
+      }
+    }
+
     // 5. Persist order states.
     for (const id of makerIds) {
       const o = live.get(id)!;
@@ -445,6 +461,9 @@ function validateInput(i: PlaceOrderInput) {
   }
   if (!Number.isInteger(i.qty) || i.qty <= 0 || i.qty > 1_000_000) {
     throw new ExchangeError("INVALID", "quantity must be a whole number of shares between 1 and 1,000,000");
+  }
+  if (i.maxCost !== undefined && (i.side !== "BUY" || !Number.isSafeInteger(i.maxCost) || i.maxCost < 0)) {
+    throw new ExchangeError("INVALID", "maxCost must be a whole number of ticks, on buy orders only");
   }
 }
 

@@ -6,7 +6,7 @@
  * Rules, all in one place so they can be tuned:
  *  - the invited person must be a brand-new account (made within a day of signing in via the link);
  *  - the reward is paid on their first real trade, once their total traded value reaches a minimum
- *    (so a one-cent poke doesn't count), and never twice;
+ *    (so a one-cent poke doesn't count), and never twice; trades against the inviter don't count;
  *  - there's no limit on how many people one person can invite;
  *  - suspended accounts and bots never earn, and nobody can invite themselves.
  */
@@ -135,11 +135,18 @@ export async function payReferralIfDue(
       .for("update");
     if (!ref) return null;
 
+    // Trades against the inviter don't count, so the two can't wash-trade their way to the reward.
     const [vol] = await tx
       .select({ v: sql<string>`COALESCE(SUM(ABS(${tradeLegs.cash})), 0)::text` })
       .from(tradeLegs)
       .innerJoin(trades, eq(trades.id, tradeLegs.tradeId))
-      .where(and(eq(tradeLegs.userId, input.refereeId), isNull(trades.undoneAt)));
+      .where(
+        and(
+          eq(tradeLegs.userId, input.refereeId),
+          isNull(trades.undoneAt),
+          sql`NOT EXISTS (SELECT 1 FROM trade_legs other WHERE other.trade_id = ${trades.id} AND other.user_id = ${ref.referrerId})`,
+        ),
+      );
     if (Number(vol?.v ?? 0) < cfg.minVolumeTicks) return null;
 
     const [referee] = await tx.select().from(users).where(eq(users.id, ref.refereeId));

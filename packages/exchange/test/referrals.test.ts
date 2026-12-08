@@ -91,6 +91,22 @@ describe("referrals", () => {
     expect((await referralSummary(db, bob.id)).invitedBy).toMatchObject({ id: alice.id, status: "paid" });
   });
 
+  it("doesn't count trades against the inviter toward the reward", async () => {
+    const monger = await makeUser(db, "monger", { isCheesemonger: true });
+    const alice = await makeUser(db, "alice");
+    const bob = await makeUser(db, "bob");
+    await fund(db, alice.id, 100_000);
+    await fund(db, bob.id, 100_000);
+    await fund(db, monger.id, 100_000);
+    const { wedges } = await makeWheel(db, monger.id, ["Yes"]);
+    await attachReferral(db, { refereeId: bob.id, code: await ensureReferralCode(db, alice.id) });
+
+    await trade(bob.id, wedges[0]!.id, alice.id, 40); // wash trade with the inviter
+    expect(await payReferralIfDue(db, { refereeId: bob.id })).toBeNull();
+    await trade(bob.id, wedges[0]!.id, monger.id, 20); // a real trade with someone else
+    expect(await payReferralIfDue(db, { refereeId: bob.id })).not.toBeNull();
+  });
+
   it("has no limit on how many invited people the inviter earns on", async () => {
     const monger = await makeUser(db, "monger", { isCheesemonger: true });
     const alice = await makeUser(db, "alice");

@@ -189,6 +189,9 @@ export async function placeOrderAction(input: TradeInput): Promise<ActionResult>
   return attempt(async () => {
     const u = await signedIn(true);
     const wedgeId = requireUuid(input.wedgeId, "wedgeId");
+    if (input.outcome !== "YES" && input.outcome !== "NO") return fail("Pick Yes or No.");
+    if (input.side !== "BUY" && input.side !== "SELL") return fail("Pick buy or sell.");
+    if (input.mode !== "market" && input.mode !== "limit") return fail("Pick a market or limit order.");
     const db = await getDb();
     const ex = await getExchange();
     const label = `${input.side === "BUY" ? "Bought" : "Sold"} ${input.outcome === "YES" ? "Yes" : "No"}`;
@@ -230,9 +233,11 @@ export async function placeOrderAction(input: TradeInput): Promise<ActionResult>
     let qty: number;
     let limit: number | null;
     let partial = false;
+    let maxCost: number | undefined;
     if (input.side === "BUY") {
       const budget = parseLatta(input.amount ?? "");
       if (!budget) return fail("Enter an amount of Latta Cheese to spend.");
+      maxCost = budget;
       const q = quoteBuy(levels, budget);
       qty = q.shares;
       limit = q.worstPrice;
@@ -255,7 +260,12 @@ export async function placeOrderAction(input: TradeInput): Promise<ActionResult>
       price: limit,
       qty,
       tif: "IOC",
+      maxCost,
+    }).catch((e: unknown) => {
+      if (e instanceof ExchangeError && e.code === "PRICE_MOVED") return null;
+      throw e;
     });
+    if (!r) return fail("The price moved before your order arrived, so it would have cost more than you entered. Nothing was filled.");
     if (r.trades.length > 0) settleReferral(u.id);
     after(() => requoteForWedge(wedgeId));
     revalidatePath("/", "layout");
@@ -269,7 +279,7 @@ export async function placeOrderAction(input: TradeInput): Promise<ActionResult>
 export async function cancelOrderAction(orderId: string): Promise<ActionResult> {
   return attempt(async () => {
     const u = await signedIn();
-    await (await getExchange()).cancelOrder(u.id, orderId);
+    await (await getExchange()).cancelOrder(u.id, requireUuid(orderId, "order id"));
     revalidatePath("/", "layout");
     return { ok: true, message: "Order cancelled." };
   });
